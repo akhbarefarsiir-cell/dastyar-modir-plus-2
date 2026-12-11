@@ -11,6 +11,7 @@ import {
 import { PlatformAdminPanel } from "./components/PlatformAdminPanel";
 import { PublicLanding } from "./components/PublicLanding";
 import { PublishCenter } from "./components/PublishCenter";
+import { QuickStartGuide } from "./components/QuickStartGuide";
 import { RealTelegramBotPanel } from "./components/RealTelegramBotPanel";
 import { SubscriptionPanel } from "./components/SubscriptionPanel";
 import { WorkspaceChannelsPanel } from "./components/WorkspaceChannelsPanel";
@@ -369,6 +370,21 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <>
+            {activeTab !== "admin" && (
+              <QuickStartGuide
+                userId={profile.uid}
+                botUsername={platform.botUsername || DEFAULT_BOT_USERNAME}
+                channelCount={channels.length}
+                hasPublishedPost={posts.some(
+                  (p) => p.status === "PUBLISHED" || p.status === "EDITED"
+                )}
+                activeTab={activeTab}
+                onGoToChannels={() => setActiveTab("channels")}
+                onGoToPublish={() => setActiveTab("publish")}
+                onGoToBot={() => setActiveTab("bot")}
+              />
+            )}
+
             {activeTab === "publish" && (
               <PublishCenter
                 botName={platform.botName}
@@ -386,6 +402,21 @@ export const App: React.FC = () => {
                   soroush: platform.modules.soroush && workspace.modules.soroush,
                   igap: platform.modules.igap && workspace.modules.igap,
                   transfer_bots: platform.modules.transfer_bots && workspace.modules.transfer_bots,
+                }}
+                menuPreviewConfig={{
+                  ...defaults,
+                  botName: platform.botName,
+                  botUsername: platform.botUsername || DEFAULT_BOT_USERNAME,
+                  panelSubtitle: platform.panelSubtitle || DEFAULT_PANEL_SUBTITLE,
+                  workspaceName: workspace.name || platform.botName,
+                  supportUsername: platform.supportUsername,
+                  announcementChannelUsername: platform.announcementUsername,
+                  defaultChannelSignature: workspace.defaultSignature || platform.defaultSignature,
+                  forceSubscriptionEnabled: platform.forceSubscriptionEnabled,
+                  reportBackupEnabled: platform.reportBackupEnabled,
+                  modules: platform.modules,
+                  forceSubChannels,
+                  screens,
                 }}
                 botConfigured={botConfigured}
                 posts={posts}

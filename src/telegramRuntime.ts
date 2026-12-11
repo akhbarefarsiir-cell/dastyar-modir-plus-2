@@ -26,8 +26,17 @@ interface TelegramUserSession {
 
 interface TelegramApiResponse<T = unknown> {
   ok: boolean;
+  error_code?: number;
+  aborted?: boolean;
   description?: string;
   result?: T;
+}
+
+export interface TelegramPollingStatus {
+  running: boolean;
+  startedAt: string | null;
+  processedCount: number;
+  lastError: string | null;
 }
 
 export interface OutboundInlineButton {
@@ -101,6 +110,18 @@ export function getWebhookUrlInfo(): { url: string | null; source: "env" | "auto
   return { url: null, source: "none" };
 }
 
+export function isAuthProtectedPreviewUrl(url: string | null): boolean {
+  if (!url) return false;
+  return /^https:\/\/ais-(?:dev|pre)-[^/]+\.run\.app\b/i.test(url.trim());
+}
+
+export function shouldAutoStartPolling(): boolean {
+  if (!settings.telegramBotToken.trim()) return false;
+  const info = getWebhookUrlInfo();
+  if (!info.url) return true;
+  return info.source === "auto" && isAuthProtectedPreviewUrl(info.url);
+}
+
 export function resolveWebhookEndpointUrl(): string | null {
   return getWebhookUrlInfo().url;
 }
@@ -143,7 +164,8 @@ export async function syncTelegramBotCommands(): Promise<boolean> {
 export async function callTelegramApi<T = unknown>(
   method: string,
   payload?: Record<string, unknown>,
-  timeoutMs = 12_000
+  timeoutMs = 12_000,
+  externalSignal?: AbortSignal
 ): Promise<TelegramApiResponse<T>> {
   if (!settings.telegramBotToken) {
     return {
@@ -158,6 +180,13 @@ export async function callTelegramApi<T = unknown>(
   )}/${safeMethod}`;
 
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      return { ok: false, aborted: true, description: "درخواست متوقف شد." };
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(endpoint, {
@@ -170,11 +199,15 @@ export async function callTelegramApi<T = unknown>(
     if (!res.ok || !data.ok) {
       return {
         ok: false,
+        error_code: data.error_code ?? res.status,
         description: data.description || `Telegram API error (${res.status})`,
       };
     }
     return data;
   } catch (err) {
+    if (externalSignal?.aborted) {
+      return { ok: false, aborted: true, description: "درخواست متوقف شد." };
+    }
     const timedOut = err instanceof Error && err.name === "AbortError";
     return {
       ok: false,
@@ -184,6 +217,9 @@ export async function callTelegramApi<T = unknown>(
     };
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
@@ -368,6 +404,9 @@ async function sendScreen(chatId: number, screenId: MenuScreenId, prefix?: strin
   const screen = runtimeConfig.screens[screenId];
   const text = prefix ? `${prefix}\n\n${screen.message}` : screen.message;
   const keyboard = buildInlineKeyboardForScreen(screenId);
+  if (screenId === "workspace_naming" && keyboard.length === 0) {
+    keyboard.push([{ text: "ادامه با نام پیش‌فرض و نمایش منوی اصلی", callback_data: "menu:home" }]);
+  }
   await callTelegramApi("sendMessage", {
     chat_id: chatId,
     text,
@@ -377,6 +416,7 @@ async function sendScreen(chatId: number, screenId: MenuScreenId, prefix?: strin
 }
 
 interface TelegramUpdate {
+  update_id?: number;
   message?: {
     chat?: { id?: number; type?: string };
     from?: { id?: number; username?: string };
@@ -558,7 +598,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     selectedChannelId: runtimeConfig.channels[0]?.id ?? null,
   };
 
-  if (text === "/start") {
+  if (/^\/start(?:@\w+)?(?:\s|$)/i.test(text)) {
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/start" });
     const missing = await checkForceSubscription(userId);
     if (missing.length > 0) {
@@ -567,13 +607,19 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       await sendScreen(chatId, "force_sub");
       return;
     }
+    const existing = sessions.get(userId);
+    if (existing && (existing.screen === "main_panel" || existing.screen === "channel_menu")) {
+      existing.screen = "main_panel";
+      await sendScreen(chatId, "main_panel");
+      return;
+    }
     session.screen = "workspace_naming";
     sessions.set(userId, session);
     await sendScreen(chatId, "workspace_naming");
     return;
   }
 
-  if (text === "/menu") {
+  if (/^\/menu(?:@\w+)?(?:\s|$)/i.test(text)) {
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/menu" });
     session.screen = "main_panel";
     sessions.set(userId, session);
@@ -581,7 +627,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     return;
   }
 
-  if (text === "/channels") {
+  if (/^\/channels(?:@\w+)?(?:\s|$)/i.test(text)) {
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/channels" });
     const lines =
       runtimeConfig.channels.length > 0
@@ -596,7 +642,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     return;
   }
 
-  if (text === "/admin") {
+  if (/^\/admin(?:@\w+)?(?:\s|$)/i.test(text)) {
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/admin" });
     if (!isAuthorizedTelegramAdmin(userId)) {
       await callTelegramApi("sendMessage", {
@@ -678,4 +724,157 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
     chat_id: chatId,
     text: reportLines.join("\n"),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Long Polling (getUpdates) engine — keeps the real bot live even when the
+// app runs behind an auth-protected preview URL where Telegram webhooks get 302.
+// ---------------------------------------------------------------------------
+const pollingState: {
+  running: boolean;
+  starting: boolean;
+  startedAt: string | null;
+  processedCount: number;
+  lastError: string | null;
+  offset: number;
+  abortController: AbortController | null;
+} = {
+  running: false,
+  starting: false,
+  startedAt: null,
+  processedCount: 0,
+  lastError: null,
+  offset: 0,
+  abortController: null,
+};
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export function getPollingStatus(): TelegramPollingStatus {
+  return {
+    running: pollingState.running,
+    startedAt: pollingState.startedAt,
+    processedCount: pollingState.processedCount,
+    lastError: pollingState.lastError,
+  };
+}
+
+export function stopTelegramPolling(): void {
+  pollingState.running = false;
+  pollingState.starting = false;
+  if (pollingState.abortController) {
+    pollingState.abortController.abort();
+    pollingState.abortController = null;
+  }
+}
+
+async function runPollingLoop(controller: AbortController): Promise<void> {
+  let consecutiveErrors = 0;
+
+  while (pollingState.running && !controller.signal.aborted) {
+    const res = await callTelegramApi<TelegramUpdate[]>(
+      "getUpdates",
+      {
+        offset: pollingState.offset,
+        timeout: 20,
+        allowed_updates: ["message", "callback_query"],
+      },
+      28_000,
+      controller.signal
+    );
+
+    if (res.aborted || !pollingState.running || controller.signal.aborted) {
+      break;
+    }
+
+    if (!res.ok) {
+      if (res.error_code === 409) {
+        pollingState.lastError =
+          "نمونهٔ دیگری از ربات هم‌زمان در حال دریافت پیام است (409 Conflict). نمونهٔ قبلی را متوقف کنید و دوباره Polling را بزنید.";
+        pollingState.running = false;
+        pollingState.abortController = null;
+        console.warn("[dastyar] Telegram polling stopped due to 409 conflict.");
+        break;
+      }
+      consecutiveErrors += 1;
+      pollingState.lastError = res.description || "خطا در دریافت پیام از تلگرام.";
+      const delayMs = consecutiveErrors >= 3 ? 6_000 : 3_000;
+      await sleepWithSignal(delayMs, controller.signal);
+      continue;
+    }
+
+    consecutiveErrors = 0;
+    pollingState.lastError = null;
+    const updates = Array.isArray(res.result) ? res.result : [];
+    for (const update of updates) {
+      if (typeof update.update_id === "number" && update.update_id >= pollingState.offset) {
+        pollingState.offset = update.update_id + 1;
+      }
+      try {
+        await handleTelegramUpdate(update);
+        pollingState.processedCount += 1;
+      } catch (err) {
+        console.error("[dastyar] Error handling Telegram update:", err);
+      }
+    }
+  }
+}
+
+export async function startTelegramPolling(): Promise<{
+  ok: boolean;
+  error?: string;
+  polling: TelegramPollingStatus;
+}> {
+  if (!settings.telegramBotToken.trim()) {
+    return {
+      ok: false,
+      error: "توکن ربات (TELEGRAM_BOT_TOKEN) روی سرور تنظیم نشده است.",
+      polling: getPollingStatus(),
+    };
+  }
+  if (pollingState.running || pollingState.starting) {
+    return { ok: true, polling: getPollingStatus() };
+  }
+
+  pollingState.starting = true;
+  pollingState.lastError = null;
+
+  try {
+    // Clear any existing webhook (preserving pending updates such as an unanswered /start)
+    const delRes = await callTelegramApi("deleteWebhook", { drop_pending_updates: false }, 12_000);
+    if (!delRes.ok) {
+      pollingState.lastError = delRes.description || "پاک‌کردن Webhook قبلی ناموفق بود.";
+      return { ok: false, error: pollingState.lastError, polling: getPollingStatus() };
+    }
+
+    await syncTelegramBotCommands().catch(() => false);
+
+    const controller = new AbortController();
+    pollingState.abortController = controller;
+    pollingState.running = true;
+    pollingState.startedAt = new Date().toISOString();
+    pollingState.lastError = null;
+
+    void runPollingLoop(controller);
+    console.log("[dastyar] Telegram Long Polling started.");
+    return { ok: true, polling: getPollingStatus() };
+  } finally {
+    pollingState.starting = false;
+  }
 }

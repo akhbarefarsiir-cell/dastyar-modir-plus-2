@@ -1,10 +1,11 @@
-import { FileText, Pencil, Send, Trash2, X } from "lucide-react";
+import { ExternalLink, FileText, Pencil, Send, Trash2, X } from "lucide-react";
 import React, { useEffect, useMemo, useState } from "react";
 import {
   formatCaption,
   MESSENGER_META,
   QUEUE_MODE_LABELS,
   type ChannelConfig,
+  type MenuScreenId,
   type MessengerKey,
   type StudioConfig,
 } from "../../shared/studio";
@@ -26,6 +27,7 @@ interface PublishCenterProps {
   onSelectChannel: (id: string) => void;
   defaultSignature: string;
   modules: StudioConfig["modules"];
+  menuPreviewConfig: StudioConfig;
   botConfigured: boolean;
   posts: PublishedPostDoc[];
   onPostsChange: (next: PublishedPostDoc[]) => void;
@@ -50,6 +52,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   activeChannel,
   onSelectChannel,
   defaultSignature,
+  menuPreviewConfig,
   botConfigured,
   posts,
   onPostsChange,
@@ -57,6 +60,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   onGoToBotSetup,
 }) => {
   const [rawText, setRawText] = useState("");
+  const [previewScreen, setPreviewScreen] = useState<MenuScreenId>("main_panel");
   const [previewMessenger, setPreviewMessenger] = useState<MessengerKey>("telegram");
   const [disablePreview, setDisablePreview] = useState(Boolean(activeChannel?.disableWebPagePreview));
   const [silentMode, setSilentMode] = useState(Boolean(activeChannel?.silentMode));
@@ -282,21 +286,72 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   };
 
   if (channels.length === 0 || !activeChannel) {
+    const cleanBot = (botUsername || "ai_modir_bot").replace(/^@/, "");
     return (
-      <section className="rounded-xl border border-slate-200 bg-white p-10 text-center">
-        <h1 className="text-lg font-bold text-slate-900">هنوز هیچ کانالی به فضای کاری اضافه نشده است</h1>
-        <p className="mx-auto mt-2 max-w-md text-sm text-slate-500">
-          برای ارسال و مدیریت پیام‌های واقعی در تلگرام، ابتدا حداقل یک کانال اضافه کنید و ربات را
-          در آن ادمین نمایید.
-        </p>
-        <button
-          type="button"
-          onClick={onGoToChannels}
-          className="mt-5 rounded-lg bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-sky-700"
-        >
-          افزودن اولین کانال
-        </button>
-      </section>
+      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+        <section className="rounded-xl border border-slate-200 bg-white p-7 lg:col-span-7">
+          <h1 className="text-lg font-bold text-slate-900">
+            برای شروع انتشار، اولین کانال خود را متصل کنید
+          </h1>
+          <p className="mt-2 text-sm leading-7 text-slate-600">
+            می‌توانید کانال‌های تلگرام خود را هم از داخل همین وب‌اپلیکیشن و هم مستقیم در چت با ربات{" "}
+            <span className="font-mono font-semibold text-slate-900" dir="ltr">
+              @{cleanBot}
+            </span>{" "}
+            مدیریت کنید. در سمت مقابل، منوی واقعی ربات قابل کلیک و تست است.
+          </p>
+
+          <dl className="mt-6 space-y-3 border-t border-slate-100 pt-5 text-sm">
+            <div>
+              <dt className="font-bold text-slate-900">انتشار از وب‌اپلیکیشن</dt>
+              <dd className="mt-0.5 text-xs leading-6 text-slate-600">
+                متن را بنویسید، پیش‌نمایش پاکسازی و امضا را در ۶ پیام‌رسان ببینید، منتشر کنید و بعداً
+                درجا ویرایش یا حذف نمایید.
+              </dd>
+            </div>
+            <div>
+              <dt className="font-bold text-slate-900">انتشار سریع از داخل تلگرام</dt>
+              <dd className="mt-0.5 text-xs leading-6 text-slate-600">
+                پس از اجرای <span className="font-mono font-semibold">/start</span> در{" "}
+                <span className="font-mono font-semibold" dir="ltr">
+                  @{cleanBot}
+                </span>
+                ، هر متنی که برای ربات بفرستید با قواعد و امضای کانال پیش‌فرض ارسال می‌شود.
+              </dd>
+            </div>
+          </dl>
+
+          <div className="mt-6 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={onGoToChannels}
+              className="rounded-lg bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-sky-700"
+            >
+              افزودن اولین کانال
+            </button>
+            <a
+              href={`https://t.me/${encodeURIComponent(cleanBot)}?start=web`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+            >
+              <span>باز کردن @{cleanBot} در تلگرام</span>
+              <ExternalLink className="h-4 w-4" />
+            </a>
+          </div>
+        </section>
+
+        <aside className="lg:col-span-5">
+          <TelegramPhone
+            mode="menu"
+            botName={botName}
+            botUsername={cleanBot}
+            config={menuPreviewConfig}
+            activeScreen={previewScreen}
+            onChangeScreen={setPreviewScreen}
+          />
+        </aside>
+      </div>
     );
   }
 

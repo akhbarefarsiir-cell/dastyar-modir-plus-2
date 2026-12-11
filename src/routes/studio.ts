@@ -16,14 +16,18 @@ import {
 import {
   callTelegramApi,
   dispatchDomesticRelays,
+  getPollingStatus,
   getRuntimeConfig,
   getRuntimeEvents,
   getWebhookSecretInfo,
   getWebhookUrlInfo,
+  isAuthProtectedPreviewUrl,
   resetRuntimeConfig,
   resolveWebhookEndpointUrl,
   resolveWebhookSecret,
   setRuntimeConfig,
+  startTelegramPolling,
+  stopTelegramPolling,
   syncTelegramBotCommands,
   type OutboundInlineButton,
 } from "../telegramRuntime.js";
@@ -106,8 +110,10 @@ studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
     webhookUrlConfigured: webhookUrlInfo.url !== null,
     resolvedWebhookUrl: webhookUrlInfo.url,
     webhookUrlSource: webhookUrlInfo.source,
+    isPreviewUrl: isAuthProtectedPreviewUrl(webhookUrlInfo.url),
     webhookSecretConfigured: webhookSecretInfo.source !== "none",
     webhookSecretSource: webhookSecretInfo.source,
+    polling: getPollingStatus(),
     relaysConfigured: {
       rubika: settings.rubikaBotToken.trim().length > 0,
       bale: settings.baleBotToken.trim().length > 0,
@@ -126,6 +132,8 @@ studioRouter.get("/telegram/me", requireFirebaseAuth, async (_req: FirebaseAuthR
       configured: false,
       bot: null,
       webhook: null,
+      polling: getPollingStatus(),
+      isPreviewUrl: isAuthProtectedPreviewUrl(resolveWebhookEndpointUrl()),
     });
     return;
   }
@@ -163,16 +171,41 @@ studioRouter.get("/telegram/me", requireFirebaseAuth, async (_req: FirebaseAuthR
           lastErrorMessage: hookRes.result.last_error_message || "",
         }
       : null,
+    polling: getPollingStatus(),
+    isPreviewUrl: isAuthProtectedPreviewUrl(resolveWebhookEndpointUrl()),
   });
 });
 
+// Start / stop Telegram Long Polling (admin only)
+studioRouter.post("/telegram/polling/start", requireFirebaseAdmin, async (_req: FirebaseAuthRequest, res: Response) => {
+  const result = await startTelegramPolling();
+  if (!result.ok) {
+    res.status(502).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+studioRouter.post("/telegram/polling/stop", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {
+  stopTelegramPolling();
+  res.json({ ok: true, polling: getPollingStatus() });
+});
+
 // Register webhook using server-configured TELEGRAM_WEBHOOK_PUBLIC_URL + TELEGRAM_WEBHOOK_SECRET (admin only)
-studioRouter.post("/telegram/webhook/enable", requireFirebaseAdmin, async (_req: FirebaseAuthRequest, res: Response) => {
+studioRouter.post("/telegram/webhook/enable", requireFirebaseAdmin, async (req: FirebaseAuthRequest, res: Response) => {
   const url = resolveWebhookEndpointUrl();
   if (!url) {
     res.status(400).json({
       ok: false,
       error: "آدرس عمومی HTTPS برای ثبت Webhook یافت نشد. متغیر TELEGRAM_WEBHOOK_PUBLIC_URL را در Secrets قرار دهید.",
+    });
+    return;
+  }
+  if (isAuthProtectedPreviewUrl(url) && req.body?.force !== true) {
+    res.status(400).json({
+      ok: false,
+      error:
+        "آدرس فعلی پیش‌نمایش پشت صفحهٔ ورود گوگل است و تلگرام هنگام ارسال پیام خطای 302 Found می‌گیرد. در این محیط از دکمهٔ «دریافت مستقیم (Polling)» استفاده کنید یا پس از انتشار عمومی (Publish)، Webhook را فعال نمایید.",
     });
     return;
   }
@@ -185,6 +218,8 @@ studioRouter.post("/telegram/webhook/enable", requireFirebaseAdmin, async (_req:
     return;
   }
 
+  stopTelegramPolling();
+
   const result = await callTelegramApi("setWebhook", {
     url,
     secret_token: secretToken,
@@ -196,7 +231,7 @@ studioRouter.post("/telegram/webhook/enable", requireFirebaseAdmin, async (_req:
     return;
   }
   await syncTelegramBotCommands().catch(() => false);
-  res.json({ ok: true, url });
+  res.json({ ok: true, url, polling: getPollingStatus() });
 });
 
 studioRouter.post("/telegram/webhook/disable", requireFirebaseAdmin, async (_req: FirebaseAuthRequest, res: Response) => {
@@ -205,7 +240,7 @@ studioRouter.post("/telegram/webhook/disable", requireFirebaseAdmin, async (_req
     res.status(502).json({ ok: false, error: result.description });
     return;
   }
-  res.json({ ok: true });
+  res.json({ ok: true, polling: getPollingStatus() });
 });
 
 // Verify a Telegram channel/chat via getChat + getChatMember

@@ -6,11 +6,20 @@ import {
   ExternalLink,
   Link2,
   Link2Off,
+  Play,
   RefreshCw,
+  Square,
   UploadCloud,
 } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 import { authedFetch } from "../firebase";
+
+interface PollingStatusPayload {
+  running: boolean;
+  startedAt: string | null;
+  processedCount: number;
+  lastError: string | null;
+}
 
 interface BotInfoPayload {
   ok: boolean;
@@ -26,6 +35,8 @@ interface BotInfoPayload {
     pendingUpdateCount: number;
     lastErrorMessage: string;
   } | null;
+  polling?: PollingStatusPayload;
+  isPreviewUrl?: boolean;
   error?: string;
 }
 
@@ -36,8 +47,10 @@ interface ServerStatusPayload {
   webhookUrlConfigured: boolean;
   resolvedWebhookUrl?: string | null;
   webhookUrlSource?: "env" | "auto" | "none";
+  isPreviewUrl?: boolean;
   webhookSecretConfigured: boolean;
   webhookSecretSource?: "env" | "auto" | "none";
+  polling?: PollingStatusPayload;
   relaysConfigured: Record<"rubika" | "bale" | "eitaa" | "soroush" | "igap", boolean>;
 }
 
@@ -155,6 +168,34 @@ export const RealTelegramBotPanel: React.FC<RealTelegramBotPanelProps> = ({
     }
   };
 
+  const handlePollingAction = async (start: boolean) => {
+    setBusyAction(start ? "poll_start" : "poll_stop");
+    setNotice(null);
+    try {
+      if (start) {
+        await onSyncRuntime();
+      }
+      const res = await authedFetch(
+        start ? "/api/telegram/polling/start" : "/api/telegram/polling/stop",
+        { method: "POST" }
+      );
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (res.ok && data.ok) {
+        setNotice({
+          ok: true,
+          text: start
+            ? "دریافت مستقیم (Polling) فعال شد. همین الان در تلگرام به ربات /start یا /menu بفرستید تا منوهای زنده را ببینید."
+            : "دریافت مستقیم (Polling) متوقف شد.",
+        });
+        await refresh();
+      } else {
+        setNotice({ ok: false, text: data.error || "تغییر وضعیت Polling ناموفق بود." });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleSync = async () => {
     setBusyAction("sync");
     setNotice(null);
@@ -172,7 +213,9 @@ export const RealTelegramBotPanel: React.FC<RealTelegramBotPanelProps> = ({
 
   const bot = botInfo?.bot ?? null;
   const webhook = botInfo?.webhook ?? null;
-  const expectedUsername = (configuredBotUsername || "Ai_modir_bot").replace(/^@/, "");
+  const polling = botInfo?.polling ?? status?.polling ?? null;
+  const isPreviewUrl = Boolean(botInfo?.isPreviewUrl ?? status?.isPreviewUrl);
+  const expectedUsername = (configuredBotUsername || "ai_modir_bot").replace(/^@/, "");
   const botLink = bot?.link || `https://t.me/${expectedUsername}`;
   const hasUsernameMismatch =
     Boolean(bot?.username) &&
@@ -229,33 +272,70 @@ export const RealTelegramBotPanel: React.FC<RealTelegramBotPanelProps> = ({
                 </div>
               </div>
               <div>
-                <div className="text-xs text-slate-500">وضعیت Webhook تلگرام</div>
+                <div className="text-xs text-slate-500">وضعیت دریافت پیام (Polling / Webhook)</div>
                 <div className="mt-1 text-sm font-bold text-slate-950">
-                  {webhook?.url ? (
+                  {polling?.running ? (
                     <span className="inline-flex items-center gap-1.5 text-emerald-700">
                       <CheckCircle2 className="h-4 w-4" />
-                      فعال
+                      متصل و آنلاین (دریافت مستقیم Polling)
+                    </span>
+                  ) : webhook?.url ? (
+                    <span className="inline-flex items-center gap-1.5 text-emerald-700">
+                      <CheckCircle2 className="h-4 w-4" />
+                      متصل با Webhook عمومی
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 text-amber-700">
                       <AlertCircle className="h-4 w-4" />
-                      ثبت نشده
+                      غیرفعال
                     </span>
                   )}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-xs text-slate-500" dir="ltr">
-                  {webhook?.url || "برای پاسخ‌دهی خودکار ربات، Webhook را فعال کنید"}
+                <div className="mt-0.5 truncate text-xs text-slate-500">
+                  {polling?.running
+                    ? polling.startedAt
+                      ? `فعال از ساعت ${new Date(polling.startedAt).toLocaleTimeString("fa-IR")}`
+                      : "در حال گوش‌دادن به پیام‌های تلگرام"
+                    : webhook?.url || "برای پاسخ‌گویی خودکار ربات، Polling یا Webhook را فعال کنید"}
                 </div>
-              </div>
-              <div>
-                <div className="text-xs text-slate-500">صف پیام‌های منتظر</div>
-                <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-950">
-                  {webhook?.pendingUpdateCount ?? 0}
-                </div>
-                {webhook?.lastErrorMessage && (
-                  <p className="mt-0.5 text-xs text-red-600">{webhook.lastErrorMessage}</p>
+                {polling?.lastError && (
+                  <p className="mt-1 text-xs text-red-600">{polling.lastError}</p>
                 )}
               </div>
+              <div>
+                <div className="text-xs text-slate-500">
+                  {polling?.running ? "پیام‌های پردازش‌شده" : "صف پیام‌های منتظر"}
+                </div>
+                <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-950">
+                  {polling?.running
+                    ? polling.processedCount
+                    : webhook?.pendingUpdateCount ?? 0}
+                </div>
+                {!polling?.running && webhook?.lastErrorMessage && (
+                  <p className="mt-0.5 text-xs text-red-600" dir="ltr">
+                    {webhook.lastErrorMessage}
+                  </p>
+                )}
+              </div>
+              {isPreviewUrl && (
+                <div className="sm:col-span-3 rounded-lg border border-sky-200 bg-sky-50/70 px-4 py-3 text-xs leading-6 text-slate-700">
+                  <span className="font-bold text-slate-900">حالت محیط پیش‌نمایش:</span> آدرس فعلی
+                  پیش‌نمایش پشت صفحهٔ ورود گوگل است، بنابراین تلگرام هنگام ارسال به Webhook با خطای{" "}
+                  <span className="font-mono font-semibold" dir="ltr">
+                    302 Found
+                  </span>{" "}
+                  روبه‌رو می‌شود. برای حل این موضوع، حالت{" "}
+                  <span className="font-bold text-slate-900">دریافت مستقیم (Polling)</span> به‌طور
+                  خودکار فعال می‌شود تا همین الان ربات{" "}
+                  <span className="font-mono font-semibold" dir="ltr">
+                    @{bot.username}
+                  </span>{" "}
+                  به <span className="font-mono font-semibold">/start</span> و{" "}
+                  <span className="font-mono font-semibold">/menu</span> پاسخ دهد. پس از انتشار
+                  عمومی روی دامنه بدون صفحه ورود (مثل Cloud Run Publish یا سرور شخصی)، می‌توانید از
+                  Webhook هم استفاده کنید.
+                </div>
+              )}
               {hasUsernameMismatch && (
                 <div className="sm:col-span-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-6 text-amber-900">
                   توکن فعلی سرور به ربات{" "}
@@ -295,26 +375,58 @@ export const RealTelegramBotPanel: React.FC<RealTelegramBotPanelProps> = ({
 
           {isAdmin && (
             <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-5">
+              {!polling?.running ? (
+                <button
+                  type="button"
+                  disabled={busyAction !== null || !status?.configured}
+                  onClick={() => void handlePollingAction(true)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>
+                    {busyAction === "poll_start"
+                      ? "در حال اتصال..."
+                      : "فعال‌سازی دریافت مستقیم (Polling)"}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handlePollingAction(false)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-45"
+                >
+                  <Square className="h-3 w-3" />
+                  <span>{busyAction === "poll_stop" ? "در حال توقف..." : "توقف Polling"}</span>
+                </button>
+              )}
               <button
                 type="button"
-                disabled={busyAction !== null || !status?.configured}
+                disabled={busyAction !== null || !status?.configured || isPreviewUrl}
+                title={
+                  isPreviewUrl
+                    ? "آدرس پیش‌نمایش پشت ورود گوگل است؛ از Polling استفاده کنید یا پس از انتشار عمومی Webhook را بزنید."
+                    : undefined
+                }
                 onClick={() => void handleWebhookAction(true)}
                 className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300"
               >
                 <Link2 className="h-3.5 w-3.5" />
                 <span>
-                  {busyAction === "enable" ? "در حال ثبت..." : "فعال‌سازی Webhook روی تلگرام"}
+                  {busyAction === "enable" ? "در حال ثبت..." : "فعال‌سازی Webhook عمومی"}
                 </span>
               </button>
-              <button
-                type="button"
-                disabled={busyAction !== null || !webhook?.url}
-                onClick={() => void handleWebhookAction(false)}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <Link2Off className="h-3.5 w-3.5" />
-                <span>غیرفعال‌سازی Webhook</span>
-              </button>
+              {webhook?.url && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleWebhookAction(false)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Link2Off className="h-3.5 w-3.5" />
+                  <span>غیرفعال‌سازی Webhook</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={busyAction !== null}
@@ -462,7 +574,7 @@ export const RealTelegramBotPanel: React.FC<RealTelegramBotPanelProps> = ({
             <div>
               <h2 className="text-base font-bold text-slate-900">رویدادهای واقعی دریافت‌شده از تلگرام</h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                آخرین دستورات و کلیک‌هایی که از طریق Webhook به ربات زنده رسیده‌اند.
+                آخرین دستورات و کلیک‌هایی که از طریق ربات زنده (Polling یا Webhook) دریافت شده‌اند.
               </p>
             </div>
             <span className="font-mono text-xs tabular-nums text-slate-500">
@@ -472,8 +584,11 @@ export const RealTelegramBotPanel: React.FC<RealTelegramBotPanelProps> = ({
 
           {events.length === 0 ? (
             <p className="mt-4 text-xs text-slate-500">
-              هنوز پیامی از طریق Webhook دریافت نشده است. پس از فعال‌سازی Webhook، در تلگرام به ربات
-              خود <span className="font-mono">/start</span> بفرستید و دکمه بروزرسانی را بزنید.
+              هنوز پیامی از تلگرام دریافت نشده است. در تلگرام به ربات{" "}
+              <span className="font-mono font-semibold" dir="ltr">
+                @{bot?.username || expectedUsername}
+              </span>{" "}
+              دستور <span className="font-mono">/start</span> بفرستید و دکمه بروزرسانی را بزنید.
             </p>
           ) : (
             <div className="mt-4 overflow-x-auto">

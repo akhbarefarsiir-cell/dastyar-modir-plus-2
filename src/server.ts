@@ -9,6 +9,11 @@ import { studioRouter } from "./routes/studio.js";
 import { workerRouter } from "./routes/worker.js";
 import { workspaceRouter } from "./routes/workspace.js";
 import { bootstrapStore } from "./store.js";
+import {
+  shouldAutoStartPolling,
+  startTelegramPolling,
+  stopTelegramPolling,
+} from "./telegramRuntime.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -61,9 +66,23 @@ async function attachFrontend(): Promise<void> {
 
 attachFrontend()
   .then(() => {
-    app.listen(settings.port, settings.host, () => {
+    const server = app.listen(settings.port, settings.host, () => {
       console.log(`Dastyar Platform running on http://${settings.host}:${settings.port}`);
+      if (shouldAutoStartPolling()) {
+        void startTelegramPolling().then((res) => {
+          if (!res.ok) {
+            console.warn("[dastyar] Auto-start Telegram polling failed:", res.error);
+          }
+        });
+      }
     });
+
+    const shutdown = () => {
+      stopTelegramPolling();
+      server.close(() => process.exit(0));
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
   })
   .catch((err) => {
     console.error("[dastyar] Failed to start server:", err);

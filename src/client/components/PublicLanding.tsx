@@ -101,7 +101,7 @@ export const PublicLanding: React.FC<PublicLandingProps> = ({
               از همین پنل یا از طریق خود ربات واقعی در تلگرام منتشر، ویرایش و مدیریت کنید.
             </p>
 
-            <div className="mt-8 flex flex-wrap items-center gap-5">
+            <div className="mt-8 flex flex-wrap items-center gap-3.5">
               <button
                 type="button"
                 disabled={signingIn}
@@ -111,9 +111,23 @@ export const PublicLanding: React.FC<PublicLandingProps> = ({
                 <span>{signingIn ? "در حال اتصال به گوگل..." : "شروع رایگان با حساب گوگل"}</span>
                 <ArrowLeft className="h-4 w-4" />
               </button>
+              {botUrl && (
+                <a
+                  href={`${botUrl}?start=web`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50"
+                >
+                  <span>باز کردن ربات</span>
+                  <span className="font-mono text-xs text-sky-700" dir="ltr">
+                    @{botUsername}
+                  </span>
+                  <ExternalLink className="h-3.5 w-3.5 text-slate-500" />
+                </a>
+              )}
               <a
                 href="#plans"
-                className="whitespace-nowrap text-sm font-semibold text-slate-700 underline decoration-slate-300 underline-offset-4 hover:text-slate-950"
+                className="whitespace-nowrap px-1 text-sm font-semibold text-slate-600 underline decoration-slate-300 underline-offset-4 hover:text-slate-950"
               >
                 مشاهده تعرفه‌ها
               </a>
