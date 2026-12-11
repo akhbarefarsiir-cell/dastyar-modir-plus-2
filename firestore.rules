@@ -1,0 +1,497 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        ('email_verified' in request.auth.token &&
+          request.auth.token.email_verified == true &&
+          'email' in request.auth.token &&
+          request.auth.token.email == 'akhbarefarsi.ir@gmail.com') ||
+        ('phone_number' in request.auth.token &&
+          request.auth.token.phone_number == '+989333129698')
+      );
+    }
+
+    function isAdmin() {
+      return isSuperAdmin();
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidModulesMap(m) {
+      return m is map &&
+        m.keys().hasAll(['rubika', 'bale', 'eitaa', 'soroush', 'igap', 'transfer_bots']) &&
+        m.keys().hasOnly(['rubika', 'bale', 'eitaa', 'soroush', 'igap', 'transfer_bots']) &&
+        m.rubika is bool &&
+        m.bale is bool &&
+        m.eitaa is bool &&
+        m.soroush is bool &&
+        m.igap is bool &&
+        m.transfer_bots is bool;
+    }
+
+    function isValidRelaysMap(r) {
+      return r is map &&
+        r.keys().hasAll(['rubika', 'bale', 'eitaa', 'soroush', 'igap']) &&
+        r.keys().hasOnly(['rubika', 'bale', 'eitaa', 'soroush', 'igap']) &&
+        r.rubika is string && r.rubika.size() <= 100 &&
+        r.bale is string && r.bale.size() <= 100 &&
+        r.eitaa is string && r.eitaa.size() <= 100 &&
+        r.soroush is string && r.soroush.size() <= 100 &&
+        r.igap is string && r.igap.size() <= 100;
+    }
+
+    function isValidRuleScope(v) {
+      return v is string && v in ['off', 'line', 'match'];
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'plan', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'plan', 'status', 'telegramUserId', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == uid && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() <= 120 &&
+        data.role is string && data.role in ['user', 'admin'] &&
+        data.plan is string && data.plan in ['free_trial', 'starter', 'pro', 'enterprise'] &&
+        data.status is string && data.status in ['ACTIVE', 'SUSPENDED'] &&
+        (!('telegramUserId' in data) || (data.telegramUserId is string && data.telegramUserId.size() <= 32 && data.telegramUserId.matches('^$|^[0-9]{5,20}$'))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminGrant(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        data.uid is string && data.uid == uid && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'defaultSignature', 'supportUsername', 'announcementUsername', 'language', 'status', 'modules', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'defaultSignature', 'supportUsername', 'announcementUsername', 'language', 'status', 'modules', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.defaultSignature is string && data.defaultSignature.size() <= 600 &&
+        data.supportUsername is string && data.supportUsername.size() <= 64 &&
+        data.announcementUsername is string && data.announcementUsername.size() <= 64 &&
+        data.language is string && data.language in ['fa', 'ar', 'en'] &&
+        data.status is string && data.status in ['ACTIVE', 'SUSPENDED'] &&
+        isValidModulesMap(data.modules) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChannel(data, workspaceId) {
+      return data.keys().hasAll([
+          'workspaceId', 'ownerId', 'name', 'chatId', 'isDefault', 'queueMode',
+          'useDefaultSignature', 'signature', 'verifiedTitle', 'generalCleanup',
+          'removeTelegramIds', 'removeHashtags', 'removeInternalLinks',
+          'removeExternalLinks', 'removeInternalHyperlinks', 'removeExternalHyperlinks',
+          'watermarkEnabled', 'watermarkText', 'watermarkPosition', 'watermarkOpacity',
+          'relays', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'workspaceId', 'ownerId', 'name', 'chatId', 'isDefault', 'queueMode',
+          'useDefaultSignature', 'signature', 'verifiedTitle', 'generalCleanup',
+          'removeTelegramIds', 'removeHashtags', 'removeInternalLinks',
+          'removeExternalLinks', 'removeInternalHyperlinks', 'removeExternalHyperlinks',
+          'customRules', 'watermarkEnabled', 'watermarkText', 'watermarkPosition', 'watermarkOpacity',
+          'fontPreset', 'silentMode', 'disableWebPagePreview',
+          'relays', 'createdAt', 'updatedAt'
+        ]) &&
+        data.workspaceId == workspaceId && isValidId(data.workspaceId) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.chatId is string && data.chatId.size() >= 5 && data.chatId.size() <= 64 &&
+        data.chatId.matches('^@[a-zA-Z0-9_]{5,32}$|^-?[0-9]{5,20}$') &&
+        data.isDefault is bool &&
+        data.queueMode is string && data.queueMode in ['IMMEDIATE', 'SCHEDULED', 'RECURRING', 'DRAFT'] &&
+        data.useDefaultSignature is bool &&
+        data.signature is string && data.signature.size() <= 600 &&
+        data.verifiedTitle is string && data.verifiedTitle.size() <= 140 &&
+        data.generalCleanup is bool &&
+        isValidRuleScope(data.removeTelegramIds) &&
+        isValidRuleScope(data.removeHashtags) &&
+        isValidRuleScope(data.removeInternalLinks) &&
+        isValidRuleScope(data.removeExternalLinks) &&
+        isValidRuleScope(data.removeInternalHyperlinks) &&
+        isValidRuleScope(data.removeExternalHyperlinks) &&
+        (!('customRules' in data) || (data.customRules is list && data.customRules.size() <= 20 && (data.customRules.size() == 0 || data.customRules[0] is map))) &&
+        data.watermarkEnabled is bool &&
+        data.watermarkText is string && data.watermarkText.size() <= 80 &&
+        data.watermarkPosition is string && data.watermarkPosition in ['bottom-right', 'bottom-left', 'top-right', 'top-left', 'center'] &&
+        data.watermarkOpacity is number && data.watermarkOpacity >= 20 && data.watermarkOpacity <= 100 &&
+        (!('fontPreset' in data) || (data.fontPreset is string && data.fontPreset in ['default', 'vazirmatn_bold', 'vazirmatn_medium', 'mono'])) &&
+        (!('silentMode' in data) || data.silentMode is bool) &&
+        (!('disableWebPagePreview' in data) || data.disableWebPagePreview is bool) &&
+        isValidRelaysMap(data.relays) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPost(data, workspaceId) {
+      return data.keys().hasAll([
+          'workspaceId', 'ownerId', 'channelId', 'channelName', 'chatId',
+          'rawText', 'formattedText', 'status', 'telegramMessageId',
+          'errorMessage', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'workspaceId', 'ownerId', 'channelId', 'channelName', 'chatId',
+          'rawText', 'formattedText', 'status', 'telegramMessageId',
+          'errorMessage', 'createdAt', 'updatedAt'
+        ]) &&
+        data.workspaceId == workspaceId && isValidId(data.workspaceId) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.channelId) &&
+        data.channelName is string && data.channelName.size() <= 100 &&
+        data.chatId is string && data.chatId.size() <= 64 &&
+        data.rawText is string && data.rawText.size() >= 1 && data.rawText.size() <= 4096 &&
+        data.formattedText is string && data.formattedText.size() >= 1 && data.formattedText.size() <= 4096 &&
+        data.status is string && data.status in ['DRAFT', 'PUBLISHED', 'EDITED', 'DELETED', 'FAILED'] &&
+        data.telegramMessageId is number && data.telegramMessageId >= 0 &&
+        data.errorMessage is string && data.errorMessage.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformConfig(data) {
+      return data.keys().hasAll([
+          'botName', 'supportUsername', 'announcementUsername', 'defaultSignature',
+          'forceSubscriptionEnabled', 'reportBackupEnabled', 'modules', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'botName', 'botUsername', 'panelSubtitle', 'supportUsername',
+          'announcementUsername', 'defaultSignature',
+          'forceSubscriptionEnabled', 'reportBackupEnabled', 'modules', 'updatedAt'
+        ]) &&
+        data.botName is string && data.botName.size() >= 1 && data.botName.size() <= 80 &&
+        (!('botUsername' in data) || (data.botUsername is string && data.botUsername.size() <= 32 && data.botUsername.matches('^$|^[a-zA-Z0-9_]{3,32}$'))) &&
+        (!('panelSubtitle' in data) || (data.panelSubtitle is string && data.panelSubtitle.size() <= 200)) &&
+        data.supportUsername is string && data.supportUsername.size() <= 64 &&
+        data.announcementUsername is string && data.announcementUsername.size() <= 64 &&
+        data.defaultSignature is string && data.defaultSignature.size() <= 600 &&
+        data.forceSubscriptionEnabled is bool &&
+        data.reportBackupEnabled is bool &&
+        isValidModulesMap(data.modules) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformAdminMeta(data) {
+      return data.keys().hasAll(['adminPhone', 'adminTelegramId', 'updatedAt']) &&
+        data.keys().hasOnly(['adminPhone', 'adminTelegramId', 'updatedAt']) &&
+        data.adminPhone is string && data.adminPhone.size() <= 24 &&
+        data.adminPhone.matches('^$|^[0-9+\\-\\s]{7,24}$') &&
+        data.adminTelegramId is string && data.adminTelegramId.size() <= 20 &&
+        data.adminTelegramId.matches('^$|^[0-9]{5,20}$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlatformScreen(data, screenId) {
+      return data.keys().hasAll(['screenId', 'title', 'message', 'buttons', 'updatedAt']) &&
+        data.keys().hasOnly(['screenId', 'title', 'message', 'buttons', 'updatedAt']) &&
+        data.screenId == screenId &&
+        data.screenId in ['force_sub', 'workspace_naming', 'pre_sub', 'main_panel', 'channel_menu', 'platform_admin'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
+        data.buttons is list && data.buttons.size() <= 20 &&
+        (data.buttons.size() == 0 || data.buttons[0] is map) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidForceSubChannel(data) {
+      return data.keys().hasAll(['title', 'usernameOrLink', 'enabled', 'order', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['title', 'usernameOrLink', 'enabled', 'order', 'createdAt', 'updatedAt']) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+        data.usernameOrLink is string && data.usernameOrLink.size() >= 2 && data.usernameOrLink.size() <= 200 &&
+        data.enabled is bool &&
+        data.order is number && data.order >= 0 && data.order <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlan(data) {
+      return data.keys().hasAll([
+          'name', 'subtitle', 'priceToman', 'durationDays', 'maxChannels',
+          'domesticRelaysIncluded', 'features', 'order', 'isActive', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'subtitle', 'priceToman', 'durationDays', 'maxChannels',
+          'domesticRelaysIncluded', 'features', 'order', 'isActive', 'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.subtitle is string && data.subtitle.size() <= 160 &&
+        data.priceToman is number && data.priceToman >= 0 && data.priceToman <= 500000000 &&
+        data.durationDays is number && data.durationDays >= 1 && data.durationDays <= 3650 &&
+        data.maxChannels is number && data.maxChannels >= 1 && data.maxChannels <= 500 &&
+        data.domesticRelaysIncluded is bool &&
+        data.features is list && data.features.size() <= 10 &&
+        (data.features.size() == 0 || data.features[0] is string) &&
+        data.order is number && data.order >= 0 && data.order <= 100 &&
+        data.isActive is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSubscriptionRequest(data) {
+      return data.keys().hasAll([
+          'ownerId', 'workspaceId', 'workspaceName', 'planId', 'planName',
+          'note', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'workspaceId', 'workspaceName', 'planId', 'planName',
+          'note', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.workspaceId) &&
+        data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 100 &&
+        isValidId(data.planId) &&
+        data.planName is string && data.planName.size() >= 1 && data.planName.size() <= 80 &&
+        data.note is string && data.note.size() <= 400 &&
+        data.status is string && data.status in ['PENDING', 'APPROVED', 'REJECTED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Private user profiles (PII isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().role == 'user' &&
+        incoming().plan == 'free_trial' &&
+        incoming().status == 'ACTIVE' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time && (
+          (isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'telegramUserId', 'updatedAt'])) ||
+          isAdmin()
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Locked: exclusive super-admin access is verified directly via Firebase Auth token
+    match /admins/{userId} {
+      allow read, write: if false;
+    }
+
+    // Customer workspaces
+    match /workspaces/{workspaceId} {
+      allow get: if isSignedIn() && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(workspaceId) &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().status == 'ACTIVE' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(workspaceId) &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'defaultSignature', 'supportUsername', 'announcementUsername',
+              'language', 'modules', 'updatedAt'
+            ])) ||
+          isAdmin()
+        );
+      allow delete: if isVerified() && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // Per-channel settings guarded by Master Gate
+      match /channels/{channelId} {
+        allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(channelId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(workspaceId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow create: if isVerified() &&
+          isValidId(workspaceId) &&
+          isValidId(channelId) &&
+          isValidChannel(incoming(), workspaceId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceOwner(workspaceId);
+        allow update: if isVerified() &&
+          isValidId(workspaceId) &&
+          isValidId(channelId) &&
+          isValidChannel(incoming(), workspaceId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().workspaceId == existing().workspaceId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            (isWorkspaceOwner(workspaceId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'chatId', 'isDefault', 'queueMode', 'useDefaultSignature',
+                'signature', 'verifiedTitle', 'generalCleanup',
+                'removeTelegramIds', 'removeHashtags', 'removeInternalLinks',
+                'removeExternalLinks', 'removeInternalHyperlinks', 'removeExternalHyperlinks',
+                'customRules', 'watermarkEnabled', 'watermarkText', 'watermarkPosition', 'watermarkOpacity',
+                'fontPreset', 'silentMode', 'disableWebPagePreview',
+                'relays', 'updatedAt'
+              ])) ||
+            isAdmin()
+          );
+        allow delete: if isVerified() && isValidId(workspaceId) && isValidId(channelId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+      }
+
+      // Workspace published posts guarded by Master Gate + terminal DELETED lock
+      match /posts/{postId} {
+        allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(postId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(workspaceId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow create: if isVerified() &&
+          isValidId(workspaceId) &&
+          isValidId(postId) &&
+          isValidPost(incoming(), workspaceId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceOwner(workspaceId);
+        allow update: if isVerified() &&
+          isValidId(workspaceId) &&
+          isValidId(postId) &&
+          isValidPost(incoming(), workspaceId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().workspaceId == existing().workspaceId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            (isWorkspaceOwner(workspaceId) &&
+              existing().status != 'DELETED' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'rawText', 'formattedText', 'status', 'telegramMessageId', 'errorMessage', 'updatedAt'
+              ])) ||
+            isAdmin()
+          );
+        allow delete: if isVerified() && isValidId(workspaceId) && isValidId(postId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+      }
+    }
+
+    // Global platform config (public read, admin-only write)
+    match /platform/config {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isAdmin() &&
+        isValidPlatformConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Private super-admin contact and Telegram admin ID metadata (super-admin only)
+    match /platform/adminMeta {
+      allow get: if isAdmin();
+      allow list: if false;
+      allow create, update: if isAdmin() &&
+        isValidPlatformAdminMeta(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Global live bot menu screens (public read, admin-only write)
+    match /platformScreens/{screenId} {
+      allow get: if isValidId(screenId);
+      allow list: if true;
+      allow create, update: if isAdmin() &&
+        isValidId(screenId) &&
+        isValidPlatformScreen(incoming(), screenId) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(screenId);
+    }
+
+    // Global required force-subscription channels (public read, admin-only write)
+    match /forceSubChannels/{channelId} {
+      allow get: if isValidId(channelId);
+      allow list: if true;
+      allow create: if isAdmin() &&
+        isValidId(channelId) &&
+        isValidForceSubChannel(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(channelId) &&
+        isValidForceSubChannel(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(channelId);
+    }
+
+    // Public subscription plans (public read, admin-only write)
+    match /plans/{planId} {
+      allow get: if isValidId(planId);
+      allow list: if true;
+      allow create, update: if isAdmin() &&
+        isValidId(planId) &&
+        isValidPlan(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(planId);
+    }
+
+    // Subscription upgrade/activation requests (terminal APPROVED/REJECTED lock)
+    match /subscriptionRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(requestId) &&
+        isValidSubscriptionRequest(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().status == 'PENDING' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isWorkspaceOwner(incoming().workspaceId);
+      allow update: if isVerified() &&
+        isValidId(requestId) &&
+        isValidSubscriptionRequest(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().workspaceId == existing().workspaceId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+  }
+}

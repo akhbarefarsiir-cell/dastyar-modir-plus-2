@@ -1,6 +1,12 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
-import { INSECURE_SECRET_VALUES, settings } from "../config.js";
+import { settings } from "../config.js";
+import {
+  handleTelegramUpdate,
+  hasValidWebhookSecret,
+  resolveWebhookEndpointUrl,
+  resolveWebhookSecret,
+} from "../telegramRuntime.js";
 
 export const botRouter = Router();
 
@@ -11,23 +17,22 @@ function safeTokenEquals(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-botRouter.post("/webhook", (req: Request, res: Response) => {
-  if (
-    !settings.telegramWebhookPublicUrl ||
-    INSECURE_SECRET_VALUES.has(settings.telegramWebhookSecret)
-  ) {
+botRouter.post("/webhook", async (req: Request, res: Response) => {
+  if (!settings.telegramBotToken || !resolveWebhookEndpointUrl() || !hasValidWebhookSecret()) {
     res.status(404).json({ detail: "webhook mode is not enabled" });
     return;
   }
 
   const provided = req.header("x-telegram-bot-api-secret-token") || "";
-  if (!safeTokenEquals(provided, settings.telegramWebhookSecret)) {
+  if (!safeTokenEquals(provided, resolveWebhookSecret())) {
     res.status(401).json({ detail: "invalid secret token" });
     return;
   }
 
-  res.status(501).json({
-    error: "Not yet migrated",
-    detail: "Telegram aiogram bot webhook dispatcher was not migrated from Python.",
-  });
+  try {
+    await handleTelegramUpdate(req.body ?? {});
+  } catch (err) {
+    console.error("[dastyar] Telegram webhook handler error:", err);
+  }
+  res.json({ ok: true });
 });

@@ -1,0 +1,494 @@
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  createDefaultStudioConfig,
+  type ChannelConfig,
+  type ForceSubChannel,
+  type MenuScreenConfig,
+  type MenuScreenId,
+  type StudioConfig,
+} from "../shared/studio";
+import { PlatformAdminPanel } from "./components/PlatformAdminPanel";
+import { PublicLanding } from "./components/PublicLanding";
+import { PublishCenter } from "./components/PublishCenter";
+import { RealTelegramBotPanel } from "./components/RealTelegramBotPanel";
+import { SubscriptionPanel } from "./components/SubscriptionPanel";
+import { WorkspaceChannelsPanel } from "./components/WorkspaceChannelsPanel";
+import { auth, authedFetch, googleProvider } from "./firebase";
+import {
+  DEFAULT_BOT_USERNAME,
+  DEFAULT_PANEL_SUBTITLE,
+  SUPER_ADMIN_PHONE,
+} from "../shared/studio";
+import {
+  checkIsAdminUser,
+  DEFAULT_PLANS,
+  ensureDefaultWorkspace,
+  ensureUserProfile,
+  listMySubscriptionRequests,
+  listWorkspaceChannels,
+  listWorkspacePosts,
+  loadAdminMeta,
+  loadPublicPlatformBundle,
+  type PlanDoc,
+  type PlatformAdminMetaDoc,
+  type PlatformSettingsDoc,
+  type PublishedPostDoc,
+  type SubscriptionRequestDoc,
+  type UserProfileDoc,
+  type WorkspaceDoc,
+} from "./firestoreService";
+
+type DashboardTab = "publish" | "channels" | "bot" | "subscription" | "admin";
+type StoredChannel = ChannelConfig & { verifiedTitle: string };
+
+const defaults = createDefaultStudioConfig();
+
+export const App: React.FC = () => {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [pendingPlanId, setPendingPlanId] = useState<string | null>(null);
+
+  const [botConfigured, setBotConfigured] = useState(false);
+  const [relaysConfigured, setRelaysConfigured] = useState({
+    rubika: false,
+    bale: false,
+    eitaa: false,
+    soroush: false,
+    igap: false,
+  });
+
+  const [platform, setPlatform] = useState<PlatformSettingsDoc>({
+    botName: defaults.botName,
+    botUsername: DEFAULT_BOT_USERNAME,
+    panelSubtitle: DEFAULT_PANEL_SUBTITLE,
+    supportUsername: defaults.supportUsername,
+    announcementUsername: defaults.announcementChannelUsername,
+    defaultSignature: defaults.defaultChannelSignature,
+    forceSubscriptionEnabled: defaults.forceSubscriptionEnabled,
+    reportBackupEnabled: defaults.reportBackupEnabled,
+    modules: defaults.modules,
+  });
+  const [adminMeta, setAdminMeta] = useState<PlatformAdminMetaDoc>({
+    adminPhone: SUPER_ADMIN_PHONE,
+    adminTelegramId: "",
+  });
+  const [screens, setScreens] = useState<Record<MenuScreenId, MenuScreenConfig>>(defaults.screens);
+  const [forceSubChannels, setForceSubChannels] = useState<ForceSubChannel[]>(
+    defaults.forceSubChannels
+  );
+  const [plans, setPlans] = useState<PlanDoc[]>(DEFAULT_PLANS);
+
+  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+  const [profile, setProfile] = useState<UserProfileDoc | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [workspace, setWorkspace] = useState<WorkspaceDoc | null>(null);
+  const [channels, setChannels] = useState<StoredChannel[]>([]);
+  const [activeChannelId, setActiveChannelId] = useState("");
+  const [posts, setPosts] = useState<PublishedPostDoc[]>([]);
+  const [requests, setRequests] = useState<SubscriptionRequestDoc[]>([]);
+  const [activeTab, setActiveTab] = useState<DashboardTab>("publish");
+
+  const activeChannel = useMemo(
+    () => channels.find((c) => c.id === activeChannelId) ?? channels[0] ?? null,
+    [channels, activeChannelId]
+  );
+
+  // Public status + Firestore public landing bundle
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await fetch("/api/telegram/status");
+        if (res.ok) {
+          const data = (await res.json()) as {
+            configured?: boolean;
+            relaysConfigured?: typeof relaysConfigured;
+          };
+          setBotConfigured(Boolean(data.configured));
+          if (data.relaysConfigured) setRelaysConfigured(data.relaysConfigured);
+        }
+      } catch {
+        // Leave default unconfigured flags.
+      }
+
+      const bundle = await loadPublicPlatformBundle();
+      setPlatform(bundle.platform);
+      setScreens(bundle.screens);
+      setForceSubChannels(bundle.forceSubChannels);
+      setPlans(bundle.plans);
+    })();
+  }, []);
+
+  // Auth listener
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  const syncRuntimeToServer = useCallback(
+    async (override?: {
+      platform: PlatformSettingsDoc;
+      screens: Record<MenuScreenId, MenuScreenConfig>;
+      forceSubChannels: ForceSubChannel[];
+      channels?: StoredChannel[];
+      adminMeta?: PlatformAdminMetaDoc;
+    }): Promise<boolean> => {
+      const p = override?.platform ?? platform;
+      const sc = override?.screens ?? screens;
+      const fsub = override?.forceSubChannels ?? forceSubChannels;
+      const chs = override?.channels ?? channels;
+      const meta = override?.adminMeta ?? adminMeta;
+      const snapshot: StudioConfig = {
+        ...createDefaultStudioConfig(),
+        botName: p.botName,
+        botUsername: p.botUsername || DEFAULT_BOT_USERNAME,
+        panelSubtitle: p.panelSubtitle || DEFAULT_PANEL_SUBTITLE,
+        adminPhone: meta.adminPhone || SUPER_ADMIN_PHONE,
+        adminTelegramId: meta.adminTelegramId || "",
+        workspaceName: workspace?.name || p.botName,
+        supportUsername: p.supportUsername,
+        announcementChannelUsername: p.announcementUsername,
+        defaultChannelSignature: workspace?.defaultSignature || p.defaultSignature,
+        forceSubscriptionEnabled: p.forceSubscriptionEnabled,
+        reportBackupEnabled: p.reportBackupEnabled,
+        modules: p.modules,
+        forceSubChannels: fsub,
+        channels: chs.map(({ verifiedTitle: _, ...rest }) => rest),
+        screens: sc,
+      };
+      try {
+        const res = await authedFetch("/api/bot-runtime/sync", {
+          method: "POST",
+          body: JSON.stringify(snapshot),
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+    [platform, screens, forceSubChannels, channels, workspace, adminMeta]
+  );
+
+  // Hydrate authenticated user's profile, workspace, channels, posts, and requests
+  useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      setProfile(null);
+      setWorkspace(null);
+      setChannels([]);
+      setPosts([]);
+      setRequests([]);
+      setIsAdmin(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingWorkspace(true);
+    void (async () => {
+      try {
+        const [prof, adminFlag, ws, myReqs] = await Promise.all([
+          ensureUserProfile(user),
+          checkIsAdminUser(user),
+          ensureDefaultWorkspace(user),
+          listMySubscriptionRequests(user.uid),
+        ]);
+        const [chs, wsPosts] = await Promise.all([
+          listWorkspaceChannels(ws.id),
+          listWorkspacePosts(ws.id),
+        ]);
+        if (cancelled) return;
+        setProfile(prof);
+        setIsAdmin(adminFlag);
+        setWorkspace(ws);
+        setChannels(chs);
+        setActiveChannelId(chs[0]?.id ?? "");
+        setPosts(wsPosts);
+        setRequests(myReqs);
+        if (pendingPlanId) {
+          setActiveTab("subscription");
+        }
+        if (adminFlag) {
+          const loadedMeta = await loadAdminMeta().catch(() => ({
+            adminPhone: SUPER_ADMIN_PHONE,
+            adminTelegramId: "",
+          }));
+          if (!cancelled) {
+            setAdminMeta(loadedMeta);
+          }
+          void syncRuntimeToServer({
+            platform,
+            screens,
+            forceSubChannels,
+            channels: chs,
+            adminMeta: loadedMeta,
+          });
+        } else if (activeTab === "admin") {
+          setActiveTab("publish");
+        }
+      } finally {
+        if (!cancelled) setLoadingWorkspace(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, user?.uid]);
+
+  const handleSignIn = async (selectedPlanId?: string) => {
+    setAuthError(null);
+    setSigningIn(true);
+    if (selectedPlanId) setPendingPlanId(selectedPlanId);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch {
+      setAuthError("ورود با حساب گوگل انجام نشد. لطفاً دوباره تلاش کنید.");
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+    setActiveTab("publish");
+    setPendingPlanId(null);
+  };
+
+  if (!authReady) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F6F7F9] text-sm text-slate-500">
+        در حال بارگذاری...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <PublicLanding
+        platform={platform}
+        plans={plans}
+        relaysConfigured={relaysConfigured}
+        botConfigured={botConfigured}
+        signingIn={signingIn}
+        authError={authError}
+        onSignIn={(planId) => void handleSignIn(planId)}
+      />
+    );
+  }
+
+  const navItems: Array<{ id: DashboardTab; label: string }> = [
+    { id: "publish", label: "انتشار و پست‌ها" },
+    { id: "channels", label: "کانال‌ها" },
+    { id: "bot", label: "اتصال ربات" },
+    { id: "subscription", label: "تنظیمات و اشتراک" },
+    ...(isAdmin ? [{ id: "admin" as const, label: "مدیریت کل" }] : []),
+  ];
+
+  const currentPlan = plans.find((p) => p.id === profile?.plan);
+  const maxChannels = currentPlan?.maxChannels ?? (profile?.plan === "enterprise" ? 500 : 2);
+
+  return (
+    <div className="min-h-screen bg-[#F6F7F9] text-slate-900">
+      {/* Strict 3-zone top bar */}
+      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white">
+        <div className="mx-auto flex h-14 max-w-[1320px] items-center justify-between gap-8 px-4 sm:px-6">
+          <a
+            href="/"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveTab("publish");
+            }}
+            className="shrink-0 whitespace-nowrap text-base font-bold tracking-tight text-slate-900"
+          >
+            {platform.botName}
+          </a>
+
+          <nav className="hidden items-center gap-6 md:flex" aria-label="ناوبری پنل">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`shrink-0 whitespace-nowrap border-b-2 py-4 text-sm font-semibold transition-colors ${
+                    active
+                      ? "border-sky-600 text-slate-900"
+                      : "border-transparent text-slate-500 hover:text-slate-900"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            className="shrink-0 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            خروج
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile non-sticky navigation row */}
+      <nav className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2 md:hidden">
+        {navItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => setActiveTab(item.id)}
+            className={`shrink-0 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold ${
+              activeTab === item.id ? "bg-slate-900 text-white" : "text-slate-600"
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </nav>
+
+      <main className="mx-auto max-w-[1320px] px-4 py-6 sm:px-6">
+        {loadingWorkspace || !profile || !workspace ? (
+          <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
+            در حال آماده‌سازی فضای کاری شما...
+          </div>
+        ) : profile.status === "SUSPENDED" ? (
+          <div className="rounded-xl border border-red-200 bg-white p-8 text-center">
+            <h1 className="text-base font-bold text-red-700">حساب کاربری شما موقتاً معلق شده است</h1>
+            <p className="mt-2 text-sm text-slate-600">
+              برای پیگیری و فعال‌سازی مجدد با پشتیبانی پلتفرم در ارتباط باشید.
+            </p>
+          </div>
+        ) : (
+          <>
+            {activeTab === "publish" && (
+              <PublishCenter
+                botName={platform.botName}
+                botUsername={platform.botUsername || DEFAULT_BOT_USERNAME}
+                workspaceId={workspace.id}
+                ownerId={profile.uid}
+                channels={channels}
+                activeChannel={activeChannel}
+                onSelectChannel={setActiveChannelId}
+                defaultSignature={workspace.defaultSignature}
+                modules={{
+                  rubika: platform.modules.rubika && workspace.modules.rubika,
+                  bale: platform.modules.bale && workspace.modules.bale,
+                  eitaa: platform.modules.eitaa && workspace.modules.eitaa,
+                  soroush: platform.modules.soroush && workspace.modules.soroush,
+                  igap: platform.modules.igap && workspace.modules.igap,
+                  transfer_bots: platform.modules.transfer_bots && workspace.modules.transfer_bots,
+                }}
+                botConfigured={botConfigured}
+                posts={posts}
+                onPostsChange={setPosts}
+                onGoToChannels={() => setActiveTab("channels")}
+                onGoToBotSetup={() => setActiveTab("bot")}
+              />
+            )}
+
+            {activeTab === "channels" && (
+              <WorkspaceChannelsPanel
+                botName={platform.botName}
+                botUsername={platform.botUsername || DEFAULT_BOT_USERNAME}
+                isAdmin={isAdmin}
+                workspaceId={workspace.id}
+                ownerId={profile.uid}
+                maxChannels={maxChannels}
+                channels={channels}
+                activeChannel={activeChannel}
+                onSelectChannel={setActiveChannelId}
+                onChannelsChange={async (next) => {
+                  setChannels(next);
+                  if (isAdmin) {
+                    return syncRuntimeToServer({
+                      platform,
+                      screens,
+                      forceSubChannels,
+                      channels: next,
+                    });
+                  }
+                  return false;
+                }}
+                defaultSignature={workspace.defaultSignature}
+                botConfigured={botConfigured}
+                platformModules={{
+                  rubika: platform.modules.rubika && workspace.modules.rubika,
+                  bale: platform.modules.bale && workspace.modules.bale,
+                  eitaa: platform.modules.eitaa && workspace.modules.eitaa,
+                  soroush: platform.modules.soroush && workspace.modules.soroush,
+                  igap: platform.modules.igap && workspace.modules.igap,
+                  transfer_bots: platform.modules.transfer_bots && workspace.modules.transfer_bots,
+                }}
+              />
+            )}
+
+            {activeTab === "bot" && (
+              <RealTelegramBotPanel
+                isAdmin={isAdmin}
+                configuredBotUsername={platform.botUsername || DEFAULT_BOT_USERNAME}
+                onSyncRuntime={() => syncRuntimeToServer()}
+              />
+            )}
+
+            {activeTab === "subscription" && (
+              <SubscriptionPanel
+                profile={profile}
+                workspace={workspace}
+                channelCount={channels.length}
+                plans={plans}
+                requests={requests}
+                initialSelectedPlanId={pendingPlanId}
+                onWorkspaceChange={(nextWs) => {
+                  setWorkspace(nextWs);
+                  if (isAdmin) {
+                    void syncRuntimeToServer({
+                      platform: {
+                        ...platform,
+                        defaultSignature: nextWs.defaultSignature,
+                      },
+                      screens,
+                      forceSubChannels,
+                      channels,
+                    });
+                  }
+                }}
+                onRequestsChange={setRequests}
+              />
+            )}
+
+            {activeTab === "admin" && isAdmin && (
+              <PlatformAdminPanel
+                currentUserEmail={user.email || ""}
+                currentUserEmailVerified={user.emailVerified === true}
+                currentUserPhone={user.phoneNumber || ""}
+                platform={platform}
+                adminMeta={adminMeta}
+                screens={screens}
+                forceSubChannels={forceSubChannels}
+                plans={plans}
+                onAdminMetaChange={setAdminMeta}
+                onPlatformBundleChange={(next) => {
+                  setPlatform(next.platform);
+                  setScreens(next.screens);
+                  setForceSubChannels(next.forceSubChannels);
+                  setPlans(next.plans);
+                }}
+                onSyncRuntime={(override) => syncRuntimeToServer(override)}
+                onGoToBotSetup={() => setActiveTab("bot")}
+              />
+            )}
+          </>
+        )}
+      </main>
+    </div>
+  );
+};

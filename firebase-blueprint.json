@@ -1,0 +1,616 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile containing role, active plan, and verified email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"]
+        },
+        "plan": {
+          "type": "string",
+          "enum": ["free_trial", "starter", "pro", "enterprise"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "SUSPENDED"]
+        },
+        "telegramUserId": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^$|^[0-9]{5,20}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "plan", "status", "createdAt", "updatedAt"]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Locked collection. Super-admin access is restricted exclusively to the verified platform owner account.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Tenant-isolated customer workspace holding default branding and active messenger modules.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "defaultSignature": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "supportUsername": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "announcementUsername": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "language": {
+          "type": "string",
+          "enum": ["fa", "ar", "en"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "SUSPENDED"]
+        },
+        "modules": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "defaultSignature", "supportUsername", "announcementUsername", "language", "status", "modules", "createdAt", "updatedAt"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "Per-channel Telegram destination with independent cleanup rules, watermark settings, queue mode, and domestic relay targets.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "chatId": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 64,
+          "pattern": "^@[a-zA-Z0-9_]{5,32}$|^-?[0-9]{5,20}$"
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "queueMode": {
+          "type": "string",
+          "enum": ["IMMEDIATE", "SCHEDULED", "RECURRING", "DRAFT"]
+        },
+        "useDefaultSignature": {
+          "type": "boolean"
+        },
+        "signature": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "verifiedTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "generalCleanup": {
+          "type": "boolean"
+        },
+        "removeTelegramIds": {
+          "type": "string",
+          "enum": ["off", "line", "match"]
+        },
+        "removeHashtags": {
+          "type": "string",
+          "enum": ["off", "line", "match"]
+        },
+        "removeInternalLinks": {
+          "type": "string",
+          "enum": ["off", "line", "match"]
+        },
+        "removeExternalLinks": {
+          "type": "string",
+          "enum": ["off", "line", "match"]
+        },
+        "removeInternalHyperlinks": {
+          "type": "string",
+          "enum": ["off", "line", "match"]
+        },
+        "removeExternalHyperlinks": {
+          "type": "string",
+          "enum": ["off", "line", "match"]
+        },
+        "watermarkEnabled": {
+          "type": "boolean"
+        },
+        "watermarkText": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "watermarkPosition": {
+          "type": "string",
+          "enum": ["bottom-right", "bottom-left", "top-right", "top-left", "center"]
+        },
+        "watermarkOpacity": {
+          "type": "number"
+        },
+        "customRules": {
+          "type": "array"
+        },
+        "fontPreset": {
+          "type": "string",
+          "enum": ["default", "vazirmatn_bold", "vazirmatn_medium", "mono"]
+        },
+        "silentMode": {
+          "type": "boolean"
+        },
+        "disableWebPagePreview": {
+          "type": "boolean"
+        },
+        "relays": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "ownerId",
+        "name",
+        "chatId",
+        "isDefault",
+        "queueMode",
+        "useDefaultSignature",
+        "signature",
+        "verifiedTitle",
+        "generalCleanup",
+        "removeTelegramIds",
+        "removeHashtags",
+        "removeInternalLinks",
+        "removeExternalLinks",
+        "removeInternalHyperlinks",
+        "removeExternalHyperlinks",
+        "watermarkEnabled",
+        "watermarkText",
+        "watermarkPosition",
+        "watermarkOpacity",
+        "relays",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublishedPost": {
+      "title": "PublishedPost",
+      "description": "History record of a post dispatched to or drafted for a workspace Telegram channel.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "chatId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "rawText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "formattedText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "status": {
+          "type": "string",
+          "enum": ["DRAFT", "PUBLISHED", "EDITED", "DELETED", "FAILED"]
+        },
+        "telegramMessageId": {
+          "type": "number"
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "ownerId",
+        "channelId",
+        "channelName",
+        "chatId",
+        "rawText",
+        "formattedText",
+        "status",
+        "telegramMessageId",
+        "errorMessage",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Global platform bot settings, links, default signature, and module feature flags.",
+      "type": "object",
+      "properties": {
+        "botName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "botUsername": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^$|^[a-zA-Z0-9_]{3,32}$"
+        },
+        "panelSubtitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "supportUsername": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "announcementUsername": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "defaultSignature": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "forceSubscriptionEnabled": {
+          "type": "boolean"
+        },
+        "reportBackupEnabled": {
+          "type": "boolean"
+        },
+        "modules": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "botName",
+        "supportUsername",
+        "announcementUsername",
+        "defaultSignature",
+        "forceSubscriptionEnabled",
+        "reportBackupEnabled",
+        "modules",
+        "updatedAt"
+      ]
+    },
+    "PlatformAdminMeta": {
+      "title": "PlatformAdminMeta",
+      "description": "Private super-admin contact and Telegram admin ID configuration, strictly readable and writable only by the exclusive super admin.",
+      "type": "object",
+      "properties": {
+        "adminPhone": {
+          "type": "string",
+          "maxLength": 24,
+          "pattern": "^$|^[0-9+\\-\\s]{7,24}$"
+        },
+        "adminTelegramId": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^$|^[0-9]{5,20}$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["adminPhone", "adminTelegramId", "updatedAt"]
+    },
+    "PlatformScreen": {
+      "title": "PlatformScreen",
+      "description": "Live Telegram bot menu screen configuration synchronized with the webhook engine.",
+      "type": "object",
+      "properties": {
+        "screenId": {
+          "type": "string",
+          "enum": ["force_sub", "workspace_naming", "pre_sub", "main_panel", "channel_menu", "platform_admin"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "buttons": {
+          "type": "array"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["screenId", "title", "message", "buttons", "updatedAt"]
+    },
+    "ForceSubChannel": {
+      "title": "ForceSubChannel",
+      "description": "Required Telegram channel or group checked before users pass the bot gate.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "usernameOrLink": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 200
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "order": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["title", "usernameOrLink", "enabled", "order", "createdAt", "updatedAt"]
+    },
+    "SubscriptionPlan": {
+      "title": "SubscriptionPlan",
+      "description": "Public subscription tier shown on the landing page and upgrade flow.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "priceToman": {
+          "type": "number"
+        },
+        "durationDays": {
+          "type": "number"
+        },
+        "maxChannels": {
+          "type": "number"
+        },
+        "domesticRelaysIncluded": {
+          "type": "boolean"
+        },
+        "features": {
+          "type": "array"
+        },
+        "order": {
+          "type": "number"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "name",
+        "subtitle",
+        "priceToman",
+        "durationDays",
+        "maxChannels",
+        "domesticRelaysIncluded",
+        "features",
+        "order",
+        "isActive",
+        "updatedAt"
+      ]
+    },
+    "SubscriptionRequest": {
+      "title": "SubscriptionRequest",
+      "description": "User-submitted subscription activation or plan upgrade request reviewed by platform admins.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "planId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REJECTED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "workspaceId", "workspaceName", "planId", "planName", "note", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Platform administrator grants."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Customer workspaces isolated by ownerId."
+    },
+    "/workspaces/{workspaceId}/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Telegram channels and per-channel formatting/watermark/relay configs."
+    },
+    "/workspaces/{workspaceId}/posts/{postId}": {
+      "schema": { "$ref": "#/entities/PublishedPost" },
+      "description": "Published, edited, drafted, or deleted Telegram posts for a workspace."
+    },
+    "/platform/config": {
+      "schema": { "$ref": "#/entities/PlatformConfig" },
+      "description": "Singleton platform branding, default signature, and module toggles."
+    },
+    "/platform/adminMeta": {
+      "schema": { "$ref": "#/entities/PlatformAdminMeta" },
+      "description": "Private super-admin contact metadata accessible exclusively by the verified owner."
+    },
+    "/platformScreens/{screenId}": {
+      "schema": { "$ref": "#/entities/PlatformScreen" },
+      "description": "Global live Telegram bot menu screen layouts."
+    },
+    "/forceSubChannels/{channelId}": {
+      "schema": { "$ref": "#/entities/ForceSubChannel" },
+      "description": "Global required channels checked by the Telegram bot force-subscription gate."
+    },
+    "/plans/{planId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPlan" },
+      "description": "Subscription tiers displayed on the public website."
+    },
+    "/subscriptionRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/SubscriptionRequest" },
+      "description": "Plan activation requests submitted by workspace owners."
+    }
+  }
+}

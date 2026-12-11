@@ -1,0 +1,914 @@
+import type { User } from "firebase/auth";
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  type Timestamp,
+} from "firebase/firestore";
+import {
+  createDefaultStudioConfig,
+  SCREEN_ORDER,
+  type ChannelConfig,
+  type ChannelFontPreset,
+  type CustomCleanupRule,
+  type DomesticMessengerKey,
+  type ForceSubChannel,
+  type MenuScreenConfig,
+  type MenuScreenId,
+  type NamedCleanupRule,
+  type QueueMode,
+  type WatermarkPosition,
+} from "../shared/studio";
+import {
+  DEFAULT_BOT_USERNAME,
+  DEFAULT_PANEL_SUBTITLE,
+  SUPER_ADMIN_EMAIL,
+  SUPER_ADMIN_PHONE,
+  SUPER_ADMIN_PHONE_E164,
+} from "../shared/studio";
+import {
+  db,
+  handleFirestoreError,
+  OperationType,
+} from "./firebase";
+
+export type RuleScopeValue = "off" | "line" | "match";
+
+export interface UserProfileDoc {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: "user" | "admin";
+  plan: "free_trial" | "starter" | "pro" | "enterprise";
+  status: "ACTIVE" | "SUSPENDED";
+  telegramUserId?: string;
+}
+
+export interface WorkspaceDoc {
+  id: string;
+  ownerId: string;
+  name: string;
+  defaultSignature: string;
+  supportUsername: string;
+  announcementUsername: string;
+  language: "fa" | "ar" | "en";
+  status: "ACTIVE" | "SUSPENDED";
+  modules: Record<DomesticMessengerKey | "transfer_bots", boolean>;
+}
+
+export interface PublishedPostDoc {
+  id: string;
+  workspaceId: string;
+  ownerId: string;
+  channelId: string;
+  channelName: string;
+  chatId: string;
+  rawText: string;
+  formattedText: string;
+  status: "DRAFT" | "PUBLISHED" | "EDITED" | "DELETED" | "FAILED";
+  telegramMessageId: number;
+  errorMessage: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface PlanDoc {
+  id: string;
+  name: string;
+  subtitle: string;
+  priceToman: number;
+  durationDays: number;
+  maxChannels: number;
+  domesticRelaysIncluded: boolean;
+  features: string[];
+  order: number;
+  isActive: boolean;
+}
+
+export interface SubscriptionRequestDoc {
+  id: string;
+  ownerId: string;
+  workspaceId: string;
+  workspaceName: string;
+  planId: string;
+  planName: string;
+  note: string;
+  status: "PENDING" | "APPROVED" | "REJECTED";
+  createdAt?: Timestamp;
+}
+
+export interface PlatformSettingsDoc {
+  botName: string;
+  botUsername: string;
+  panelSubtitle: string;
+  supportUsername: string;
+  announcementUsername: string;
+  defaultSignature: string;
+  forceSubscriptionEnabled: boolean;
+  reportBackupEnabled: boolean;
+  modules: Record<DomesticMessengerKey | "transfer_bots", boolean>;
+}
+
+export interface PlatformAdminMetaDoc {
+  adminPhone: string;
+  adminTelegramId: string;
+}
+
+export const DEFAULT_PLANS: PlanDoc[] = [
+  {
+    id: "free_trial",
+    name: "آزمایشی ۳ روزه",
+    subtitle: "برای تست رایگان امکانات اصلی پیش از خرید",
+    priceToman: 0,
+    durationDays: 3,
+    maxChannels: 2,
+    domesticRelaysIncluded: true,
+    features: [
+      "اتصال تا ۲ کانال تلگرام",
+      "قواعد کامل پاکسازی و امضای خودکار",
+      "ارسال مستقیم و ویرایش پست پس از انتشار",
+      "پیش‌نمایش خروجی ۵ پیام‌رسان داخلی",
+    ],
+    order: 1,
+    isActive: true,
+  },
+  {
+    id: "starter",
+    name: "پایه",
+    subtitle: "مناسب کانال‌های شخصی و تیم‌های کوچک",
+    priceToman: 190000,
+    durationDays: 30,
+    maxChannels: 5,
+    domesticRelaysIncluded: false,
+    features: [
+      "اتصال تا ۵ کانال تلگرام مستقل",
+      "قواعد پاکسازی اختصاصی برای هر کانال",
+      "واترمارک متنی روی پیش‌نمایش تصاویر",
+      "تاریخچه کامل پیام‌های منتشرشده",
+    ],
+    order: 2,
+    isActive: true,
+  },
+  {
+    id: "pro",
+    name: "حرفه‌ای رسانه",
+    subtitle: "مناسب رسانه‌ها و شبکه‌های چندکاناله فعال",
+    priceToman: 490000,
+    durationDays: 30,
+    maxChannels: 25,
+    domesticRelaysIncluded: true,
+    features: [
+      "اتصال تا ۲۵ کانال تلگرام مستقل",
+      "ارسال هم‌زمان به پیام‌رسان‌های داخلی فعال",
+      "مدیریت منوها و عضویت اجباری اختصاصی",
+      "پشتیبانی مستقیم و اولویت‌دار",
+    ],
+    order: 3,
+    isActive: true,
+  },
+];
+
+export const PLAN_LABELS: Record<UserProfileDoc["plan"], string> = {
+  free_trial: "آزمایشی ۳ روزه",
+  starter: "پایه",
+  pro: "حرفه‌ای رسانه",
+  enterprise: "سازمانی",
+};
+
+function ruleToScope(rule: NamedCleanupRule): RuleScopeValue {
+  return rule.enabled ? rule.scope : "off";
+}
+
+function scopeToRule(scope: RuleScopeValue | undefined): NamedCleanupRule {
+  if (scope === "off") return { enabled: false, scope: "line" };
+  if (scope === "match") return { enabled: true, scope: "match" };
+  return { enabled: true, scope: "line" };
+}
+
+function makeDocId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
+export async function checkIsAdminUser(user: User): Promise<boolean> {
+  return (
+    (user.emailVerified === true &&
+      user.email?.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) ||
+    user.phoneNumber === SUPER_ADMIN_PHONE_E164
+  );
+}
+
+export async function ensureUserProfile(user: User): Promise<UserProfileDoc> {
+  const path = `users/${user.uid}`;
+  try {
+    const ref = doc(db, "users", user.uid);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const data = snap.data() as UserProfileDoc;
+      return {
+        uid: data.uid,
+        email: data.email,
+        displayName: data.displayName || user.displayName || "کاربر",
+        role: data.role,
+        plan: data.plan,
+        status: data.status,
+        telegramUserId: data.telegramUserId || "",
+      };
+    }
+
+    const email = (user.email || "").slice(0, 200);
+    const displayName = (user.displayName || email.split("@")[0] || "کاربر").slice(0, 120);
+    await setDoc(ref, {
+      uid: user.uid,
+      email,
+      displayName,
+      role: "user",
+      plan: "free_trial",
+      status: "ACTIVE",
+      telegramUserId: "",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      uid: user.uid,
+      email,
+      displayName,
+      role: "user",
+      plan: "free_trial",
+      status: "ACTIVE",
+      telegramUserId: "",
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function ensureDefaultWorkspace(user: User): Promise<WorkspaceDoc> {
+  const path = "workspaces";
+  try {
+    const q = query(
+      collection(db, "workspaces"),
+      where("ownerId", "==", user.uid),
+      limit(1)
+    );
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      const first = snap.docs[0];
+      const d = first.data();
+      return {
+        id: first.id,
+        ownerId: String(d.ownerId),
+        name: String(d.name),
+        defaultSignature: String(d.defaultSignature ?? ""),
+        supportUsername: String(d.supportUsername ?? ""),
+        announcementUsername: String(d.announcementUsername ?? ""),
+        language: (d.language as "fa" | "ar" | "en") || "fa",
+        status: (d.status as "ACTIVE" | "SUSPENDED") || "ACTIVE",
+        modules: {
+          rubika: Boolean(d.modules?.rubika ?? true),
+          bale: Boolean(d.modules?.bale ?? true),
+          eitaa: Boolean(d.modules?.eitaa ?? true),
+          soroush: Boolean(d.modules?.soroush ?? true),
+          igap: Boolean(d.modules?.igap ?? true),
+          transfer_bots: Boolean(d.modules?.transfer_bots ?? true),
+        },
+      };
+    }
+
+    const wsId = `ws_${user.uid.slice(0, 20).replace(/[^a-zA-Z0-9_-]/g, "")}`;
+    const workspaceName = `فضای کاری ${(user.displayName || "من").slice(0, 40)}`;
+    const defaults = createDefaultStudioConfig();
+    const docData = {
+      ownerId: user.uid,
+      name: workspaceName,
+      defaultSignature: defaults.defaultChannelSignature,
+      supportUsername: defaults.supportUsername,
+      announcementUsername: defaults.announcementChannelUsername,
+      language: "fa" as const,
+      status: "ACTIVE" as const,
+      modules: { ...defaults.modules },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(doc(db, "workspaces", wsId), docData);
+    return {
+      id: wsId,
+      ownerId: docData.ownerId,
+      name: docData.name,
+      defaultSignature: docData.defaultSignature,
+      supportUsername: docData.supportUsername,
+      announcementUsername: docData.announcementUsername,
+      language: docData.language,
+      status: docData.status,
+      modules: docData.modules,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateWorkspaceDoc(
+  workspaceId: string,
+  patch: Partial<
+    Pick<
+      WorkspaceDoc,
+      "name" | "defaultSignature" | "supportUsername" | "announcementUsername" | "language" | "modules"
+    >
+  >
+): Promise<void> {
+  const path = `workspaces/${workspaceId}`;
+  try {
+    await updateDoc(doc(db, "workspaces", workspaceId), {
+      ...(patch.name !== undefined ? { name: patch.name.trim().slice(0, 100) || "فضای کاری" } : {}),
+      ...(patch.defaultSignature !== undefined
+        ? { defaultSignature: patch.defaultSignature.slice(0, 600) }
+        : {}),
+      ...(patch.supportUsername !== undefined
+        ? { supportUsername: patch.supportUsername.replace(/^@/, "").slice(0, 64) }
+        : {}),
+      ...(patch.announcementUsername !== undefined
+        ? { announcementUsername: patch.announcementUsername.replace(/^@/, "").slice(0, 64) }
+        : {}),
+      ...(patch.language !== undefined ? { language: patch.language } : {}),
+      ...(patch.modules !== undefined ? { modules: patch.modules } : {}),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export function mapDocToChannel(id: string, d: Record<string, unknown>): ChannelConfig & { verifiedTitle: string } {
+  const relays = (d.relays as Record<string, string> | undefined) ?? {};
+  const rawCustom = Array.isArray(d.customRules) ? (d.customRules as CustomCleanupRule[]) : [];
+  const customRules: CustomCleanupRule[] = rawCustom
+    .slice(0, 20)
+    .filter((r) => r && typeof r.pattern === "string")
+    .map((r, i) => ({
+      id: typeof r.id === "string" && r.id ? r.id.slice(0, 48) : `cr-${i}`,
+      label: typeof r.label === "string" ? r.label.slice(0, 60) : "",
+      pattern: r.pattern.slice(0, 160),
+      isRegex: Boolean(r.isRegex),
+      scope: r.scope === "match" ? "match" : "line",
+      enabled: Boolean(r.enabled ?? true),
+    }));
+  const fontRaw = d.fontPreset;
+  const fontPreset: ChannelFontPreset =
+    fontRaw === "vazirmatn_bold" || fontRaw === "vazirmatn_medium" || fontRaw === "mono"
+      ? fontRaw
+      : "default";
+
+  return {
+    id,
+    name: String(d.name ?? ""),
+    chatId: String(d.chatId ?? ""),
+    isDefault: Boolean(d.isDefault),
+    queueMode: (d.queueMode as QueueMode) || "IMMEDIATE",
+    useDefaultSignature: Boolean(d.useDefaultSignature ?? true),
+    signature: String(d.signature ?? ""),
+    verifiedTitle: String(d.verifiedTitle ?? ""),
+    cleanup: {
+      generalBundle: Boolean(d.generalCleanup ?? true),
+      rules: {
+        telegramIds: scopeToRule(d.removeTelegramIds as RuleScopeValue),
+        hashtags: scopeToRule(d.removeHashtags as RuleScopeValue),
+        internalLinks: scopeToRule(d.removeInternalLinks as RuleScopeValue),
+        externalLinks: scopeToRule(d.removeExternalLinks as RuleScopeValue),
+        internalHyperlinks: scopeToRule(d.removeInternalHyperlinks as RuleScopeValue),
+        externalHyperlinks: scopeToRule(d.removeExternalHyperlinks as RuleScopeValue),
+      },
+      customRules,
+    },
+    watermark: {
+      enabled: Boolean(d.watermarkEnabled ?? false),
+      text: String(d.watermarkText ?? ""),
+      position: (d.watermarkPosition as WatermarkPosition) || "bottom-left",
+      opacity: Math.max(20, Math.min(100, Number(d.watermarkOpacity ?? 75))),
+    },
+    fontPreset,
+    silentMode: Boolean(d.silentMode ?? false),
+    disableWebPagePreview: Boolean(d.disableWebPagePreview ?? false),
+    relays: {
+      rubika: { enabled: Boolean(relays.rubika), target: relays.rubika || "" },
+      bale: { enabled: Boolean(relays.bale), target: relays.bale || "" },
+      eitaa: { enabled: Boolean(relays.eitaa), target: relays.eitaa || "" },
+      soroush: { enabled: Boolean(relays.soroush), target: relays.soroush || "" },
+      igap: { enabled: Boolean(relays.igap), target: relays.igap || "" },
+    },
+  };
+}
+
+export async function listWorkspaceChannels(
+  workspaceId: string
+): Promise<Array<ChannelConfig & { verifiedTitle: string }>> {
+  const path = `workspaces/${workspaceId}/channels`;
+  try {
+    const q = query(collection(db, "workspaces", workspaceId, "channels"), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => mapDocToChannel(d.id, d.data()));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createWorkspaceChannel(
+  workspaceId: string,
+  ownerId: string,
+  input: { name: string; chatId: string; isDefault: boolean; verifiedTitle?: string }
+): Promise<ChannelConfig & { verifiedTitle: string }> {
+  const id = makeDocId("ch");
+  const path = `workspaces/${workspaceId}/channels/${id}`;
+  const cleanName = input.name.trim().slice(0, 100);
+  const cleanChatId = input.chatId.trim().slice(0, 64);
+  const cleanVerified = (input.verifiedTitle || "").trim().slice(0, 140);
+  const payload = {
+    workspaceId,
+    ownerId,
+    name: cleanName,
+    chatId: cleanChatId,
+    isDefault: input.isDefault,
+    queueMode: "IMMEDIATE" as QueueMode,
+    useDefaultSignature: true,
+    signature: "",
+    verifiedTitle: cleanVerified,
+    generalCleanup: true,
+    removeTelegramIds: "line" as RuleScopeValue,
+    removeHashtags: "match" as RuleScopeValue,
+    removeInternalLinks: "line" as RuleScopeValue,
+    removeExternalLinks: "line" as RuleScopeValue,
+    removeInternalHyperlinks: "match" as RuleScopeValue,
+    removeExternalHyperlinks: "match" as RuleScopeValue,
+    customRules: [] as CustomCleanupRule[],
+    watermarkEnabled: true,
+    watermarkText: cleanChatId.slice(0, 80),
+    watermarkPosition: "bottom-left" as WatermarkPosition,
+    watermarkOpacity: 75,
+    fontPreset: "default" as ChannelFontPreset,
+    silentMode: false,
+    disableWebPagePreview: false,
+    relays: { rubika: "", bale: "", eitaa: "", soroush: "", igap: "" },
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(db, "workspaces", workspaceId, "channels", id), payload);
+    return mapDocToChannel(id, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function saveWorkspaceChannel(
+  workspaceId: string,
+  channel: ChannelConfig & { verifiedTitle?: string }
+): Promise<void> {
+  const path = `workspaces/${workspaceId}/channels/${channel.id}`;
+  try {
+    await updateDoc(doc(db, "workspaces", workspaceId, "channels", channel.id), {
+      name: channel.name.trim().slice(0, 100) || "کانال",
+      chatId: channel.chatId.trim().slice(0, 64),
+      isDefault: channel.isDefault,
+      queueMode: channel.queueMode,
+      useDefaultSignature: channel.useDefaultSignature,
+      signature: channel.signature.slice(0, 600),
+      verifiedTitle: (channel.verifiedTitle || "").slice(0, 140),
+      generalCleanup: channel.cleanup.generalBundle,
+      removeTelegramIds: ruleToScope(channel.cleanup.rules.telegramIds),
+      removeHashtags: ruleToScope(channel.cleanup.rules.hashtags),
+      removeInternalLinks: ruleToScope(channel.cleanup.rules.internalLinks),
+      removeExternalLinks: ruleToScope(channel.cleanup.rules.externalLinks),
+      removeInternalHyperlinks: ruleToScope(channel.cleanup.rules.internalHyperlinks),
+      removeExternalHyperlinks: ruleToScope(channel.cleanup.rules.externalHyperlinks),
+      customRules: channel.cleanup.customRules.slice(0, 20).map((r) => ({
+        id: r.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || makeDocId("cr"),
+        label: r.label.trim().slice(0, 60),
+        pattern: r.pattern.trim().slice(0, 160),
+        isRegex: Boolean(r.isRegex),
+        scope: r.scope === "match" ? "match" : "line",
+        enabled: Boolean(r.enabled),
+      })),
+      watermarkEnabled: channel.watermark.enabled,
+      watermarkText: channel.watermark.text.slice(0, 80),
+      watermarkPosition: channel.watermark.position,
+      watermarkOpacity: Math.max(20, Math.min(100, Math.round(channel.watermark.opacity))),
+      fontPreset: channel.fontPreset || "default",
+      silentMode: Boolean(channel.silentMode),
+      disableWebPagePreview: Boolean(channel.disableWebPagePreview),
+      relays: {
+        rubika: channel.relays.rubika.enabled ? channel.relays.rubika.target.trim().slice(0, 100) : "",
+        bale: channel.relays.bale.enabled ? channel.relays.bale.target.trim().slice(0, 100) : "",
+        eitaa: channel.relays.eitaa.enabled ? channel.relays.eitaa.target.trim().slice(0, 100) : "",
+        soroush: channel.relays.soroush.enabled ? channel.relays.soroush.target.trim().slice(0, 100) : "",
+        igap: channel.relays.igap.enabled ? channel.relays.igap.target.trim().slice(0, 100) : "",
+      },
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteWorkspaceChannel(workspaceId: string, channelId: string): Promise<void> {
+  const path = `workspaces/${workspaceId}/channels/${channelId}`;
+  try {
+    await deleteDoc(doc(db, "workspaces", workspaceId, "channels", channelId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function listWorkspacePosts(workspaceId: string): Promise<PublishedPostDoc[]> {
+  const path = `workspaces/${workspaceId}/posts`;
+  try {
+    const q = query(
+      collection(db, "workspaces", workspaceId, "posts"),
+      orderBy("createdAt", "desc"),
+      limit(40)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PublishedPostDoc, "id">) }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createWorkspacePost(
+  input: Omit<PublishedPostDoc, "id" | "createdAt" | "updatedAt">
+): Promise<PublishedPostDoc> {
+  const id = makeDocId("post");
+  const path = `workspaces/${input.workspaceId}/posts/${id}`;
+  const clean = {
+    workspaceId: input.workspaceId,
+    ownerId: input.ownerId,
+    channelId: input.channelId,
+    channelName: input.channelName.slice(0, 100),
+    chatId: input.chatId.slice(0, 64),
+    rawText: input.rawText.slice(0, 4096),
+    formattedText: input.formattedText.slice(0, 4096),
+    status: input.status,
+    telegramMessageId: Math.max(0, Math.floor(input.telegramMessageId || 0)),
+    errorMessage: input.errorMessage.slice(0, 300),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(db, "workspaces", input.workspaceId, "posts", id), clean);
+    return { id, ...input };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateWorkspacePost(
+  workspaceId: string,
+  postId: string,
+  patch: Partial<Pick<PublishedPostDoc, "rawText" | "formattedText" | "status" | "telegramMessageId" | "errorMessage">>
+): Promise<void> {
+  const path = `workspaces/${workspaceId}/posts/${postId}`;
+  try {
+    await updateDoc(doc(db, "workspaces", workspaceId, "posts", postId), {
+      ...(patch.rawText !== undefined ? { rawText: patch.rawText.slice(0, 4096) } : {}),
+      ...(patch.formattedText !== undefined ? { formattedText: patch.formattedText.slice(0, 4096) } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.telegramMessageId !== undefined ? { telegramMessageId: patch.telegramMessageId } : {}),
+      ...(patch.errorMessage !== undefined ? { errorMessage: patch.errorMessage.slice(0, 300) } : {}),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function loadPublicPlatformBundle(): Promise<{
+  platform: PlatformSettingsDoc;
+  screens: Record<MenuScreenId, MenuScreenConfig>;
+  forceSubChannels: ForceSubChannel[];
+  plans: PlanDoc[];
+}> {
+  const defaults = createDefaultStudioConfig();
+  const fallback: PlatformSettingsDoc = {
+    botName: defaults.botName,
+    botUsername: DEFAULT_BOT_USERNAME,
+    panelSubtitle: DEFAULT_PANEL_SUBTITLE,
+    supportUsername: defaults.supportUsername,
+    announcementUsername: defaults.announcementChannelUsername,
+    defaultSignature: defaults.defaultChannelSignature,
+    forceSubscriptionEnabled: defaults.forceSubscriptionEnabled,
+    reportBackupEnabled: defaults.reportBackupEnabled,
+    modules: { ...defaults.modules },
+  };
+
+  try {
+    const [cfgSnap, screensSnap, fsubSnap, plansSnap] = await Promise.all([
+      getDoc(doc(db, "platform", "config")),
+      getDocs(query(collection(db, "platformScreens"), limit(10))),
+      getDocs(query(collection(db, "forceSubChannels"), limit(30))),
+      getDocs(query(collection(db, "plans"), limit(20))),
+    ]);
+
+    const platform = cfgSnap.exists()
+      ? ({ ...fallback, ...(cfgSnap.data() as Partial<PlatformSettingsDoc>) } as PlatformSettingsDoc)
+      : fallback;
+
+    const screens = { ...defaults.screens };
+    for (const d of screensSnap.docs) {
+      const id = d.id as MenuScreenId;
+      if (SCREEN_ORDER.includes(id)) {
+        const data = d.data();
+        screens[id] = {
+          id,
+          title: String(data.title || screens[id].title),
+          message: String(data.message || screens[id].message),
+          buttons: Array.isArray(data.buttons) ? data.buttons : screens[id].buttons,
+        };
+      }
+    }
+
+    const forceSubChannels: ForceSubChannel[] = fsubSnap.empty
+      ? defaults.forceSubChannels
+      : fsubSnap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              title: String(data.title || ""),
+              usernameOrLink: String(data.usernameOrLink || ""),
+              enabled: Boolean(data.enabled),
+              simulatedJoined: false,
+              _order: Number(data.order ?? 0),
+            };
+          })
+          .sort((a, b) => a._order - b._order)
+          .map(({ _order: _, ...rest }) => rest);
+
+    const plans: PlanDoc[] = plansSnap.empty
+      ? DEFAULT_PLANS
+      : plansSnap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<PlanDoc, "id">) }))
+          .filter((p) => p.isActive)
+          .sort((a, b) => a.order - b.order);
+
+    return { platform, screens, forceSubChannels, plans };
+  } catch {
+    return {
+      platform: fallback,
+      screens: defaults.screens,
+      forceSubChannels: defaults.forceSubChannels,
+      plans: DEFAULT_PLANS,
+    };
+  }
+}
+
+export function normalizeTelegramUsername(raw: string, fallback = ""): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^https?:\/\/(?:t\.me|telegram\.me)\//i, "")
+    .replace(/^@/, "")
+    .replace(/[^a-zA-Z0-9_]/g, "")
+    .slice(0, 32);
+  if (cleaned.length >= 3) return cleaned;
+  return cleaned.length === 0 ? fallback : fallback;
+}
+
+export async function savePlatformConfig(cfg: PlatformSettingsDoc): Promise<void> {
+  const path = "platform/config";
+  try {
+    await setDoc(doc(db, "platform", "config"), {
+      botName: cfg.botName.trim().slice(0, 80) || "دستیار مدیر پلاس",
+      botUsername: normalizeTelegramUsername(cfg.botUsername, DEFAULT_BOT_USERNAME),
+      panelSubtitle: cfg.panelSubtitle.trim().slice(0, 200) || DEFAULT_PANEL_SUBTITLE,
+      supportUsername: cfg.supportUsername.replace(/^@/, "").trim().slice(0, 64),
+      announcementUsername: cfg.announcementUsername.replace(/^@/, "").trim().slice(0, 64),
+      defaultSignature: cfg.defaultSignature.slice(0, 600),
+      forceSubscriptionEnabled: cfg.forceSubscriptionEnabled,
+      reportBackupEnabled: cfg.reportBackupEnabled,
+      modules: cfg.modules,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadAdminMeta(): Promise<PlatformAdminMetaDoc> {
+  const path = "platform/adminMeta";
+  try {
+    const snap = await getDoc(doc(db, "platform", "adminMeta"));
+    if (!snap.exists()) {
+      return { adminPhone: SUPER_ADMIN_PHONE, adminTelegramId: "" };
+    }
+    const data = snap.data();
+    return {
+      adminPhone: String(data.adminPhone || SUPER_ADMIN_PHONE),
+      adminTelegramId: String(data.adminTelegramId || ""),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveAdminMeta(meta: PlatformAdminMetaDoc): Promise<void> {
+  const path = "platform/adminMeta";
+  const cleanPhone = meta.adminPhone.replace(/[^0-9+\-\s]/g, "").trim().slice(0, 24);
+  const cleanTelegramId = meta.adminTelegramId.replace(/[^0-9]/g, "").slice(0, 20);
+  try {
+    await setDoc(doc(db, "platform", "adminMeta"), {
+      adminPhone: cleanPhone.length >= 7 ? cleanPhone : SUPER_ADMIN_PHONE,
+      adminTelegramId: cleanTelegramId.length >= 5 ? cleanTelegramId : "",
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function savePlatformScreen(screen: MenuScreenConfig): Promise<void> {
+  const path = `platformScreens/${screen.id}`;
+  try {
+    await setDoc(doc(db, "platformScreens", screen.id), {
+      screenId: screen.id,
+      title: screen.title.trim().slice(0, 80),
+      message: screen.message.trim().slice(0, 2000) || " ",
+      buttons: screen.buttons.slice(0, 20),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveForceSubChannel(item: ForceSubChannel, order: number): Promise<void> {
+  const safeId = item.id.replace(/[^a-zA-Z0-9_-]/g, "") || makeDocId("fsub");
+  const path = `forceSubChannels/${safeId}`;
+  try {
+    const ref = doc(db, "forceSubChannels", safeId);
+    const existing = await getDoc(ref);
+    if (!existing.exists()) {
+      await setDoc(ref, {
+        title: item.title.trim().slice(0, 100),
+        usernameOrLink: item.usernameOrLink.trim().slice(0, 200),
+        enabled: item.enabled,
+        order,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        title: item.title.trim().slice(0, 100),
+        usernameOrLink: item.usernameOrLink.trim().slice(0, 200),
+        enabled: item.enabled,
+        order,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteForceSubChannelDoc(id: string): Promise<void> {
+  const path = `forceSubChannels/${id}`;
+  try {
+    await deleteDoc(doc(db, "forceSubChannels", id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function savePlanDoc(plan: PlanDoc): Promise<void> {
+  const safeId = plan.id.replace(/[^a-zA-Z0-9_-]/g, "") || makeDocId("plan");
+  const path = `plans/${safeId}`;
+  try {
+    await setDoc(doc(db, "plans", safeId), {
+      name: plan.name.trim().slice(0, 80),
+      subtitle: plan.subtitle.trim().slice(0, 160),
+      priceToman: Math.max(0, Math.min(500_000_000, Math.round(plan.priceToman))),
+      durationDays: Math.max(1, Math.min(3650, Math.round(plan.durationDays))),
+      maxChannels: Math.max(1, Math.min(500, Math.round(plan.maxChannels))),
+      domesticRelaysIncluded: plan.domesticRelaysIncluded,
+      features: plan.features.slice(0, 10).map((f) => f.slice(0, 120)),
+      order: Math.max(0, Math.min(100, Math.round(plan.order))),
+      isActive: plan.isActive,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function createSubscriptionRequest(input: {
+  ownerId: string;
+  workspaceId: string;
+  workspaceName: string;
+  planId: string;
+  planName: string;
+  note: string;
+}): Promise<SubscriptionRequestDoc> {
+  const id = makeDocId("req");
+  const path = `subscriptionRequests/${id}`;
+  const clean = {
+    ownerId: input.ownerId,
+    workspaceId: input.workspaceId,
+    workspaceName: input.workspaceName.trim().slice(0, 100) || "فضای کاری",
+    planId: input.planId.replace(/[^a-zA-Z0-9_-]/g, ""),
+    planName: input.planName.trim().slice(0, 80),
+    note: input.note.trim().slice(0, 400),
+    status: "PENDING" as const,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await setDoc(doc(db, "subscriptionRequests", id), clean);
+    return { id, ...input, status: "PENDING" };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function listMySubscriptionRequests(uid: string): Promise<SubscriptionRequestDoc[]> {
+  const path = "subscriptionRequests";
+  try {
+    const q = query(
+      collection(db, "subscriptionRequests"),
+      where("ownerId", "==", uid),
+      limit(20)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SubscriptionRequestDoc, "id">) }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listAllAdminData(): Promise<{
+  users: UserProfileDoc[];
+  workspaces: WorkspaceDoc[];
+  requests: SubscriptionRequestDoc[];
+}> {
+  try {
+    const [uSnap, wSnap, rSnap] = await Promise.all([
+      getDocs(query(collection(db, "users"), limit(50))),
+      getDocs(query(collection(db, "workspaces"), limit(50))),
+      getDocs(query(collection(db, "subscriptionRequests"), limit(50))),
+    ]);
+    return {
+      users: uSnap.docs.map((d) => d.data() as UserProfileDoc),
+      workspaces: wSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<WorkspaceDoc, "id">) })),
+      requests: rSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SubscriptionRequestDoc, "id">),
+      })),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, "users|workspaces|subscriptionRequests");
+  }
+}
+
+export async function adminUpdateUser(
+  uid: string,
+  patch: Partial<Pick<UserProfileDoc, "status" | "plan">>
+): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, "users", uid), {
+      ...(patch.status ? { status: patch.status } : {}),
+      ...(patch.plan ? { plan: patch.plan } : {}),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminReviewSubscriptionRequest(
+  request: SubscriptionRequestDoc,
+  decision: "APPROVED" | "REJECTED"
+): Promise<void> {
+  const path = `subscriptionRequests/${request.id}`;
+  try {
+    await updateDoc(doc(db, "subscriptionRequests", request.id), {
+      status: decision,
+      updatedAt: serverTimestamp(),
+    });
+    if (
+      decision === "APPROVED" &&
+      (request.planId === "free_trial" ||
+        request.planId === "starter" ||
+        request.planId === "pro" ||
+        request.planId === "enterprise")
+    ) {
+      await adminUpdateUser(request.ownerId, { plan: request.planId });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}

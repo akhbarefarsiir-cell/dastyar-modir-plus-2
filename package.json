@@ -6,14 +6,26 @@
   "description": "Multi-tenant Telegram channel management and domestic messenger relay platform API (migrated from Python/FastAPI to Node.js/Express).",
   "scripts": {
     "dev": "tsx src/server.ts",
-    "build": "tsc -p tsconfig.json",
-    "start": "node dist/server.js",
-    "lint": "tsc --noEmit"
+    "build": "vite build && tsc -p tsconfig.server.json",
+    "start": "NODE_ENV=production node dist/server/server.js",
+    "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "dotenv": "^16.4.7",
+    "eslint": "^10.16.0",
     "express": "^4.21.2",
-    "jsonwebtoken": "^9.0.2"
+    "firebase": "^13.5.0",
+    "jsonwebtoken": "^9.0.2",
+    "lucide-react": "^1.90.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.2"
   },
   "devDependencies": {
     "@types/express": "^5.0.1",
