@@ -1,0 +1,28 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+
+# Node.js
+node_modules/
+dist/
+
+# Runtime data, logs, backups
+*.log
+logs/
+backups/
+backup_notifier_data/
+/data/
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.sql.gz
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

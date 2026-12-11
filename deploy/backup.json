@@ -1,0 +1,42 @@
+{
+  "slug": "dastyar-modir-plus",
+  "name_fa": "دستیار مدیر پلاس",
+  "repo": "akhbarefarsiir-cell/dastyar-modir-plus",
+  "project_dir": "/home/dastyar/dastyar-modir-plus",
+  "help_page": "help/AUTO_BACKUP_REPORT_BOT.md",
+  "pages": {
+    "backup": [
+      "بکاپ و بازیابی",
+      "BACKUP_RESTORE.md"
+    ],
+    "restart": [
+      "رفع اشکال رایج",
+      "TROUBLESHOOTING.md"
+    ],
+    "update": [
+      "آپدیت خودکار",
+      "AUTO_DEPLOY.md"
+    ]
+  },
+  "secrets": "mask",
+  "include": [
+    {
+      "path": ".env",
+      "what": "تنظیمات سرور (رمز پایگاه داده، SECRET_KEY و توکن‌ها پنهان)"
+    }
+  ],
+  "postgres": [
+    {
+      "name": "database.sql",
+      "url_env": "DATABASE_URL",
+      "compose_service": "postgres",
+      "db_user": "dastyar",
+      "db_name": "dastyar",
+      "what": "کل پایگاه داده: فضاهای کاری، کاربران و نقش‌ها، کانال‌ها و ربات‌های متصل، محتوا و صف انتشار، اشتراک‌ها، عضویت اجباری، تنظیمات پلتفرم و لاگ‌ها (ستون‌های token/secret پنهان)"
+    }
+  ],
+  "panel": [
+    "data/report-backup.json"
+  ],
+  "panel_ui": "🛡 ورود به پنل مدیریت پلتفرم (یا دستور /admin) ← 🗄 بکاپ و گزارش (فقط سوپرادمین)"
+}

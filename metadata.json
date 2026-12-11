@@ -1,0 +1,5 @@
+{
+  "name": "دستیار مدیر پلاس — Dastyar Platform API",
+  "description": "Multi-tenant Telegram channel management and domestic messenger relay platform API migrated from Python/FastAPI to Node.js/Express.",
+  "requestFramePermissions": []
+}
