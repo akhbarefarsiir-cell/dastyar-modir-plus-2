@@ -1,0 +1,66 @@
+{
+  "_fields": {
+    "slug": "unique lowercase name of this project on the server; every key/alias/script/sudoers/timer name is built from it",
+    "owner/repo": "this project's GitHub repository",
+    "branch": "the branch that is deployed (the repository's default branch)",
+    "project_dir": "default folder of the project on the server, from the project's own install page",
+    "help_page": "path of the CI/CD help page; keep the project's existing file name and number",
+    "workflow": "workflow file that holds the test job; the deploy job is written between the deploy-cicd markers",
+    "workflow_header": "only when the workflow file does not exist yet: name/on/permissions/jobs + the test job",
+    "test_job": "job(s) deploy must wait for, comma-separated (empty string = no tests)",
+    "pages": "role -> [link title, file] for links: install, update, logs, github_access, security, move_server, next",
+    "variants": "one per supported install method; steps run in order after the fast-forward; sudo steps become the exact sudoers commands ({dir} = project folder); if_exists runs a step only when that path exists; units / compose_check / health are the post-deploy checks; verify = final verification commands",
+    "real_check": "one real user-level action that proves the app works",
+    "legacy": "only when the project had another auto-deploy before: summary, server cleanup commands, old key comment, old secrets, notes"
+  },
+  "slug": "example-bot",
+  "owner": "akhbarefarsiir-cell",
+  "repo": "example-bot",
+  "branch": "main",
+  "project_dir": "/opt/example-bot",
+  "help_page": "help/12-استقرارِ-خودکار-CI-CD.md",
+  "workflow": ".github/workflows/deploy.yml",
+  "workflow_header": "name: Deploy\non:\n  push:\n  pull_request:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-python@v5\n        with:\n          python-version: \"3.11\"\n      - run: pip install -r requirements.txt -r requirements-dev.txt\n      - run: python -m pytest -q",
+  "test_job": "test",
+  "app_fa": "ربات",
+  "pages": {
+    "install": ["۰۶ — نصب بدون Docker", "06-نصب-بدون-داکر-سرور-لینوکسی.md"],
+    "update": ["۱۱ — به‌روزرسانی", "11-بروزرسانی-ربات.md"],
+    "logs": ["۱۰", "10-لاگ-و-بررسی-سلامت.md"],
+    "github_access": ["۰۱", "01-دسترسی-به-گیت‌هاب-بدون-یوزرنیم-پسورد.md"],
+    "security": ["۲۰", "20-نکات-امنیتی.md"],
+    "move_server": ["۲۲", "22-انتقال-به-سرور-جدید.md"],
+    "next": ["۱۳ — بکاپ و بازیابی", "13-بکاپ-و-بازیابی.md"]
+  },
+  "variants": [
+    {
+      "id": "systemd",
+      "label": "نصب بدون Docker (venv + systemd)",
+      "when": "اگر ربات را بدون Docker با سرویس systemd به نام `example-bot` نصب کرده‌اید.",
+      "steps": [
+        {"run": "{dir}/venv/bin/pip install -q -r {dir}/requirements.txt"},
+        {"run": "systemctl restart example-bot", "sudo": true}
+      ],
+      "units": ["example-bot"],
+      "verify": [{"cmd": "systemctl is-active example-bot", "expect": "یک خط: `active`."}]
+    },
+    {
+      "id": "docker",
+      "label": "نصب با Docker",
+      "when": "اگر ربات را با `docker compose` نصب کرده‌اید.",
+      "steps": [{"run": "docker compose -f {dir}/docker-compose.yml up -d --build", "sudo": true}],
+      "compose_check": [{"file": "docker-compose.yml", "services": ["bot"]}],
+      "verify": [{"cmd": "sudo docker compose -f /opt/example-bot/docker-compose.yml ps", "expect": "ردیف `bot` با وضعیت `Up`."}]
+    }
+  ],
+  "real_check": "در تلگرام به ربات `/start` بفرستید؛ باید جواب بدهد.",
+  "legacy": {
+    "summary": "GitHub Actions با appleboy/ssh-action و Secret `DEPLOY_SSH_KEY_B64` که `/home/example-deploy/deploy.sh` را اجرا می‌کرد",
+    "server": [
+      {"why": "اسکریپت قدیمی:", "cmd": "sudo rm /home/example-deploy/deploy.sh", "expect": "هیچ چیزی چاپ نمی‌شود."}
+    ],
+    "key_comment": "github-actions-deploy",
+    "secrets": ["DEPLOY_SSH_KEY_B64"],
+    "notes": []
+  }
+}

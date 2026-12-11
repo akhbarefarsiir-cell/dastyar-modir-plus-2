@@ -1,0 +1,36 @@
+{
+  "_fields": {
+    "slug": "same slug as deploy/cicd.json: unique lowercase name on the server; timer is backup-<slug>",
+    "name_fa": "the bot's Persian name, shown first in the Telegram caption",
+    "repo": "owner/repo of this project",
+    "project_dir": "default folder of the project on the server (same as deploy/cicd.json)",
+    "help_page": "generated help page: next free number, e.g. help/19-بکاپ-خودکار-به-ربات-گزارش.md",
+    "pages": "optional role -> [link title, file]: backup, restart, update",
+    "secrets": "mask (default: tokens/passwords/sessions replaced by ***) or include (only on the owner's explicit request)",
+    "include": "files, folders or globs (relative to the project) holding settings, users and feature data; 'what' = Persian description for the page; never .. or the whole project; as = path inside the archive (e.g. a Docker volume folder stored as data/, so mask_sql/stats/restore use one path); optional=true: not reported when absent (e.g. the Docker volume path on a non-Docker install)",
+    "exclude": "extra patterns to leave out (media caches, logs, model files); a trailing / means a folder",
+    "postgres": "optional: [{name, url_env, compose_service, db_user, db_name, exclude_table_data, what}] dumped with pg_dump (host) or docker compose exec",
+    "mask_sql": "optional {\"data/x.db\": [\"UPDATE ... SET ...='***'\"]} for secrets the automatic masking cannot see",
+    "stats": "optional [{label, db, sql}] one-number queries (SQLite) shown in the caption, e.g. user count; db = archive path or a list of them (first that exists)",
+    "timer_minutes": "how often to check for changes (default 30)",
+    "max_age_hours": "send at least this often even without changes (default 24)"
+  },
+  "slug": "example-bot",
+  "name_fa": "ربات نمونه",
+  "repo": "akhbarefarsiir-cell/example-bot",
+  "project_dir": "/opt/example-bot",
+  "help_page": "help/19-بکاپ-خودکار-به-ربات-گزارش.md",
+  "pages": {
+    "backup": ["۰۸ — بکاپ و بازیابی", "08-بکاپ-و-بازیابی.md"],
+    "restart": ["۰۵ — راه‌اندازی مجدد و توقف", "05-راه‌اندازی‌مجدد-و-توقف-ربات.md"],
+    "update": ["۰۷ — به‌روزرسانی", "07-بروزرسانی-ربات.md"]
+  },
+  "secrets": "mask",
+  "include": [
+    {"path": "data/*.db", "what": "پایگاه داده: کاربران، تنظیمات و داده‌ی امکانات"},
+    {"path": "data/settings.json", "what": "تنظیمات پویا (از پنل ربات)"},
+    {"path": ".env", "what": "تنظیمات سرور (رمزها پنهان)"}
+  ],
+  "exclude": ["data/media/", "*.log"],
+  "stats": [{"label": "کاربران", "db": "data/bot.db", "sql": "SELECT COUNT(*) FROM users"}]
+}
