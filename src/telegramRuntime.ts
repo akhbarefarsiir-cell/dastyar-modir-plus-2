@@ -4,6 +4,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { INSECURE_SECRET_VALUES, settings } from "./config.js";
 import {
+  applyChannelWatermarkToMedia,
+  type MediaBufferInput,
+} from "./mediaWatermark.js";
+import {
   applyDefaultButtonIcons,
   CHANNEL_FONT_LABELS,
   createDefaultChannel,
@@ -19,6 +23,8 @@ import {
   MEDIA_POSITION_LABELS,
   NAMED_RULE_META,
   QUEUE_MODE_LABELS,
+  resolveWatermarkPosition,
+  safeExternalUrl,
   safeTelegramUrl,
   SCREEN_ORDER,
   SIGNATURE_POSITION_LABELS,
@@ -75,6 +81,7 @@ type PendingBotAction =
   | { type: "edit_channel_signature"; channelId: string }
   | { type: "edit_channel_watermark"; channelId: string }
   | { type: "edit_channel_watermark_image"; channelId: string }
+  | { type: "add_custom_rule"; channelId: string }
   | { type: "edit_relay_target"; channelId: string; messenger: DomesticMessengerKey }
   | { type: "rename_workspace" }
   | { type: "edit_default_signature" };
@@ -114,6 +121,122 @@ const projectRoot = path.resolve(
   __dirname.includes(`${path.sep}dist${path.sep}`) ? "../.." : ".."
 );
 const RUNTIME_STORE_FILE = path.join(projectRoot, "data", "bot-runtime.json");
+const RELAY_SECRETS_FILE = path.join(projectRoot, "data", "relay-secrets.json");
+
+interface RelaySecretsStore {
+  tokens: Partial<Record<DomesticMessengerKey, string>>;
+  relayUrls: Partial<Record<DomesticMessengerKey, string>>;
+}
+
+function loadRelaySecrets(): RelaySecretsStore {
+  try {
+    if (fs.existsSync(RELAY_SECRETS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(RELAY_SECRETS_FILE, "utf8")) as Partial<RelaySecretsStore>;
+      return {
+        tokens: parsed.tokens ?? {},
+        relayUrls: parsed.relayUrls ?? {},
+      };
+    }
+  } catch {
+    // Ignore malformed file and reset in memory.
+  }
+  return { tokens: {}, relayUrls: {} };
+}
+
+let relaySecrets: RelaySecretsStore = loadRelaySecrets();
+
+function persistRelaySecrets(): void {
+  try {
+    fs.mkdirSync(path.dirname(RELAY_SECRETS_FILE), { recursive: true });
+    const tmpFile = `${RELAY_SECRETS_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(relaySecrets), "utf8");
+    fs.renameSync(tmpFile, RELAY_SECRETS_FILE);
+  } catch (err) {
+    console.warn("[dastyar] Failed to persist relay secrets:", err);
+  }
+}
+
+function getEnvRelayToken(key: DomesticMessengerKey): string {
+  switch (key) {
+    case "bale":
+      return settings.baleBotToken.trim();
+    case "soroush":
+      return settings.soroushBotToken.trim();
+    case "eitaa":
+      return settings.eitaaBotToken.trim();
+    case "rubika":
+      return settings.rubikaBotToken.trim();
+    case "igap":
+      return settings.igapBotToken.trim();
+  }
+}
+
+export function getEffectiveRelayToken(key: DomesticMessengerKey): string {
+  const panelToken = (relaySecrets.tokens[key] || "").trim();
+  return panelToken || getEnvRelayToken(key);
+}
+
+export function getEffectiveRelayUrl(key: DomesticMessengerKey): string {
+  const saved = (relaySecrets.relayUrls[key] || "").trim();
+  if (saved) return saved;
+  if (key === "bale") return "https://tapi.bale.ir";
+  if (key === "soroush") return "https://bot.splus.ir";
+  if (key === "eitaa") return "https://eitaayar.ir";
+  return "";
+}
+
+function maskTokenHint(token: string): string {
+  if (!token) return "";
+  if (token.length <= 8) return "••••";
+  return `${token.slice(0, 4)}••••${token.slice(-4)}`;
+}
+
+export interface RelayCredentialStatus {
+  configured: boolean;
+  source: "panel" | "env" | "none";
+  maskedHint: string;
+  relayUrl: string;
+}
+
+export function getRelayCredentialsSummary(): Record<DomesticMessengerKey, RelayCredentialStatus> {
+  const result = {} as Record<DomesticMessengerKey, RelayCredentialStatus>;
+  for (const key of DOMESTIC_MESSENGERS) {
+    const panelToken = (relaySecrets.tokens[key] || "").trim();
+    const envToken = getEnvRelayToken(key);
+    const activeToken = panelToken || envToken;
+    result[key] = {
+      configured: activeToken.length > 0,
+      source: panelToken ? "panel" : envToken ? "env" : "none",
+      maskedHint: maskTokenHint(activeToken),
+      relayUrl: (relaySecrets.relayUrls[key] || "").trim(),
+    };
+  }
+  return result;
+}
+
+export function setRelayCredentials(
+  key: DomesticMessengerKey,
+  patch: { token?: string; clearToken?: boolean; relayUrl?: string }
+): RelayCredentialStatus {
+  if (patch.clearToken) {
+    delete relaySecrets.tokens[key];
+  } else if (typeof patch.token === "string" && patch.token.trim().length > 0) {
+    relaySecrets.tokens[key] = patch.token.trim().slice(0, 300);
+  }
+  if (typeof patch.relayUrl === "string") {
+    const trimmedUrl = patch.relayUrl.trim();
+    if (!trimmedUrl) {
+      delete relaySecrets.relayUrls[key];
+    } else {
+      const verified = safeExternalUrl(trimmedUrl);
+      if (verified) {
+        relaySecrets.relayUrls[key] = verified.replace(/\/+$/, "").slice(0, 300);
+      }
+    }
+  }
+  persistRelaySecrets();
+  return getRelayCredentialsSummary()[key];
+}
 
 const sessions = new Map<number, TelegramUserSession>();
 const runtimeEvents: BotRuntimeEvent[] = [];
@@ -165,19 +288,8 @@ function escapeHtml(raw: string): string {
     .replace(/>/g, "&gt;");
 }
 
-function getRelayTokenConfigured(key: DomesticMessengerKey): boolean {
-  switch (key) {
-    case "bale":
-      return settings.baleBotToken.trim().length > 0;
-    case "soroush":
-      return settings.soroushBotToken.trim().length > 0;
-    case "eitaa":
-      return settings.eitaaBotToken.trim().length > 0;
-    case "rubika":
-      return settings.rubikaBotToken.trim().length > 0;
-    case "igap":
-      return settings.igapBotToken.trim().length > 0;
-  }
+export function getRelayTokenConfigured(key: DomesticMessengerKey): boolean {
+  return getEffectiveRelayToken(key).length > 0;
 }
 
 if (settings.supportUsername) {
@@ -398,6 +510,7 @@ export async function syncTelegramBotCommands(): Promise<boolean> {
       { command: "messengers", description: "🌐 پیام‌رسان‌های داخلی و راهنما" },
       { command: "reports", description: "📊 گزارش‌ها و آمار انتشار" },
       { command: "help", description: "📖 راهنمای سریع راه‌اندازی" },
+      { command: "myid", description: "🪪 دریافت شناسه عددی تلگرام" },
       { command: "admin", description: "🛡 پنل مدیریت کل (مدیر کل)" },
     ],
   });
@@ -512,10 +625,17 @@ export async function callTelegramMultipart<T = unknown>(
   }
 }
 
+export interface MediaBufferAttachment {
+  buffer: Buffer;
+  filename: string;
+  mime: string;
+}
+
 export interface MediaSendOptions {
   chatId: string | number;
   mediaType: "photo" | "video" | "animation" | "document";
   mediaSource: string;
+  mediaBuffer?: MediaBufferAttachment;
   caption: string;
   parseMode?: "HTML" | "plain";
   mediaPosition?: MediaPosition;
@@ -537,7 +657,7 @@ function dataUrlToBlob(dataUrl: string): { blob: Blob; ext: string } | null {
   else if (mime === "image/gif") ext = "gif";
   else if (mime === "video/mp4") ext = "mp4";
   else if (mime === "video/quicktime") ext = "mov";
-  return { blob: new Blob([buf], { type: mime }), ext };
+  return { blob: new Blob([new Uint8Array(buf)], { type: mime }), ext };
 }
 
 export async function sendTelegramMediaPost(
@@ -561,11 +681,24 @@ export async function sendTelegramMediaPost(
     replyMarkup?: { inline_keyboard: OutboundInlineButton[][] },
     replyTo?: number
   ) => {
-    const parsedData = opts.mediaSource.startsWith("data:") ? dataUrlToBlob(opts.mediaSource) : null;
-    if (parsedData) {
+    const uploadBlob = opts.mediaBuffer
+      ? {
+          blob: new Blob([new Uint8Array(opts.mediaBuffer.buffer)], {
+            type: opts.mediaBuffer.mime,
+          }),
+          filename: opts.mediaBuffer.filename,
+        }
+      : opts.mediaSource.startsWith("data:")
+        ? (() => {
+            const parsed = dataUrlToBlob(opts.mediaSource);
+            return parsed ? { blob: parsed.blob, filename: `dastyar-media.${parsed.ext}` } : null;
+          })()
+        : null;
+
+    if (uploadBlob) {
       const form = new FormData();
       form.append("chat_id", String(opts.chatId));
-      form.append(fieldName, parsedData.blob, `dastyar-media.${parsedData.ext}`);
+      form.append(fieldName, uploadBlob.blob, uploadBlob.filename);
       if (attachedCaption) {
         form.append("caption", attachedCaption);
         if (opts.parseMode !== "plain") form.append("parse_mode", "HTML");
@@ -583,7 +716,8 @@ export async function sendTelegramMediaPost(
       }
       return callTelegramMultipart<{ message_id: number; chat?: { title?: string; username?: string } }>(
         method,
-        form
+        form,
+        60_000
       );
     }
 
@@ -600,7 +734,7 @@ export async function sendTelegramMediaPost(
         allow_sending_without_reply: replyTo ? true : undefined,
         reply_markup: replyMarkup,
       },
-      20_000
+      25_000
     );
   };
 
@@ -641,102 +775,252 @@ export async function sendTelegramMediaPost(
   return mediaRes;
 }
 
+async function sendToSingleDomesticRelay(options: {
+  key: DomesticMessengerKey;
+  targetChatId: string;
+  text: string;
+  parseMode: "HTML" | "plain";
+  mediaKind?: "photo" | "video" | "animation" | "document";
+  mediaBuffer?: MediaBufferAttachment;
+}): Promise<RuntimeRelayOutcome> {
+  const { key, targetChatId, text, parseMode, mediaKind, mediaBuffer } = options;
+  const label = DOMESTIC_GUIDE_MAP[key]?.nameFa || key;
+  const token = getEffectiveRelayToken(key);
+  const customWorkerUrl = (relaySecrets.relayUrls[key] || "").trim();
+
+  if (key === "bale" || key === "soroush") {
+    if (!token) {
+      return {
+        key,
+        messenger: label,
+        ok: false,
+        detail: "توکن ربات این پیام‌رسان تنظیم نشده است.",
+      };
+    }
+    const baseUrl =
+      customWorkerUrl || (key === "bale" ? "https://tapi.bale.ir" : "https://bot.splus.ir");
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      let res: Response;
+      if (mediaBuffer && (mediaKind === "photo" || mediaKind === "video" || mediaKind === "document")) {
+        const method =
+          mediaKind === "video" ? "sendVideo" : mediaKind === "document" ? "sendDocument" : "sendPhoto";
+        const field = mediaKind === "video" ? "video" : mediaKind === "document" ? "document" : "photo";
+        const form = new FormData();
+        form.append("chat_id", targetChatId);
+        form.append(
+          field,
+          new Blob([new Uint8Array(mediaBuffer.buffer)], { type: mediaBuffer.mime }),
+          mediaBuffer.filename
+        );
+        if (text.trim()) {
+          form.append("caption", text.slice(0, 1024));
+          if (parseMode === "HTML") form.append("parse_mode", "HTML");
+        }
+        res = await fetch(`${baseUrl}/bot${encodeURIComponent(token)}/${method}`, {
+          method: "POST",
+          body: form,
+          signal: controller.signal,
+        });
+      } else {
+        res = await fetch(`${baseUrl}/bot${encodeURIComponent(token)}/sendMessage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: targetChatId,
+            text,
+            parse_mode: parseMode === "HTML" ? "HTML" : undefined,
+          }),
+          signal: controller.signal,
+        });
+      }
+      clearTimeout(timer);
+      return {
+        key,
+        messenger: label,
+        ok: res.ok,
+        detail: res.ok ? "ارسال شد" : `خطای درگاه (${res.status})`,
+      };
+    } catch {
+      return {
+        key,
+        messenger: label,
+        ok: false,
+        detail: "خطای ارتباط با سرور پیام‌رسان",
+      };
+    }
+  }
+
+  if (key === "eitaa") {
+    if (!token) {
+      return {
+        key,
+        messenger: label,
+        ok: false,
+        detail: "توکن ایتایار تنظیم نشده است.",
+      };
+    }
+    const cleanTarget = targetChatId.replace(/^@/, "").trim();
+    const baseUrl = customWorkerUrl || "https://eitaayar.ir";
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 18_000);
+      let res: Response;
+      if (customWorkerUrl && customWorkerUrl !== "https://eitaayar.ir") {
+        res = await fetch(customWorkerUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            messenger: "eitaa",
+            token,
+            chatId: cleanTarget,
+            text,
+            parseMode,
+          }),
+          signal: controller.signal,
+        });
+      } else if (mediaBuffer) {
+        const form = new FormData();
+        form.append("chat_id", cleanTarget);
+        form.append(
+          "file",
+          new Blob([new Uint8Array(mediaBuffer.buffer)], { type: mediaBuffer.mime }),
+          mediaBuffer.filename
+        );
+        if (text.trim()) {
+          form.append("caption", text);
+        }
+        res = await fetch(`${baseUrl}/api/${encodeURIComponent(token)}/sendFile`, {
+          method: "POST",
+          body: form,
+          signal: controller.signal,
+        });
+      } else {
+        res = await fetch(`${baseUrl}/api/${encodeURIComponent(token)}/sendMessage`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: cleanTarget,
+            text,
+          }),
+          signal: controller.signal,
+        });
+      }
+      clearTimeout(timer);
+      return {
+        key,
+        messenger: label,
+        ok: res.ok,
+        detail: res.ok ? "ارسال شد" : `خطای ایتایار (${res.status})`,
+      };
+    } catch {
+      return {
+        key,
+        messenger: label,
+        ok: false,
+        detail: "خطای ارتباط با سرور ایتا",
+      };
+    }
+  }
+
+  // Rubika / iGap: dispatch via configured Transfer Worker endpoint if provided
+  if (!customWorkerUrl) {
+    return {
+      key,
+      messenger: label,
+      ok: false,
+      detail: token
+        ? "نشانی سرویس انتقال (Worker URL) وارد نشده است."
+        : "توکن و نشانی سرویس انتقال ثبت نشده است.",
+    };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    const payload: Record<string, unknown> = {
+      messenger: key,
+      token,
+      chatId: targetChatId.trim(),
+      text,
+      parseMode,
+    };
+    if (mediaBuffer && mediaBuffer.buffer.length <= 4 * 1024 * 1024) {
+      payload.mediaType = mediaKind || "photo";
+      payload.mediaFilename = mediaBuffer.filename;
+      payload.mediaMime = mediaBuffer.mime;
+      payload.mediaBase64 = mediaBuffer.buffer.toString("base64");
+    }
+    const res = await fetch(customWorkerUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    return {
+      key,
+      messenger: label,
+      ok: res.ok,
+      detail: res.ok ? "ارسال شد" : `خطای سرویس انتقال (${res.status})`,
+    };
+  } catch {
+    return {
+      key,
+      messenger: label,
+      ok: false,
+      detail: "خطای ارتباط با سرویس انتقال",
+    };
+  }
+}
+
 export async function dispatchDomesticRelays(options: {
   rawText: string;
   hasMedia: boolean;
   channel: StudioConfig["channels"][number];
   defaultSignature: string;
+  mediaKind?: "photo" | "video" | "animation" | "document";
+  mediaBuffer?: MediaBufferAttachment;
 }): Promise<RuntimeRelayOutcome[]> {
-  const { rawText, hasMedia, channel, defaultSignature } = options;
+  const { rawText, hasMedia, channel, defaultSignature, mediaKind, mediaBuffer } = options;
   const results: RuntimeRelayOutcome[] = [];
 
-  const compatibleRelays: Array<{
-    key: "bale" | "soroush";
-    label: string;
-    token: string;
-    baseUrl: string;
-  }> = [
-    {
-      key: "bale",
-      label: "بله",
-      token: settings.baleBotToken.trim(),
-      baseUrl: "https://tapi.bale.ir",
-    },
-    {
-      key: "soroush",
-      label: "سروش پلاس",
-      token: settings.soroushBotToken.trim(),
-      baseUrl: "https://bot.splus.ir",
-    },
-  ];
-
-  for (const target of compatibleRelays) {
-    const cfg = channel.relays[target.key];
-    if (!runtimeConfig.modules[target.key] || !cfg?.enabled || !cfg.target.trim()) continue;
-    if (!target.token) {
-      results.push({
-        key: target.key,
-        messenger: target.label,
-        ok: false,
-        detail: "توکن سرور این پیام‌رسان تنظیم نشده است.",
-      });
-      continue;
-    }
-
+  for (const key of DOMESTIC_MESSENGERS) {
+    const cfg = channel.relays[key];
+    if (!runtimeConfig.modules[key] || !cfg?.enabled || !cfg.target.trim()) continue;
     const formatted = formatCaption({
       rawText,
       channel,
       defaultChannelSignature: defaultSignature,
-      messenger: target.key,
+      messenger: key,
       hasMedia,
     });
-
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 10_000);
-      const res = await fetch(
-        `${target.baseUrl}/bot${encodeURIComponent(target.token)}/sendMessage`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            chat_id: cfg.target.trim(),
-            text: formatted.output,
-            parse_mode: formatted.parseMode === "HTML" ? "HTML" : undefined,
-          }),
-          signal: controller.signal,
-        }
-      );
-      clearTimeout(timer);
-      results.push({
-        key: target.key,
-        messenger: target.label,
-        ok: res.ok,
-        detail: res.ok ? "ارسال شد" : `خطای درگاه (${res.status})`,
-      });
-    } catch {
-      results.push({
-        key: target.key,
-        messenger: target.label,
-        ok: false,
-        detail: "خطای ارتباط با سرور پیام‌رسان",
-      });
-    }
-  }
-
-  for (const key of ["rubika", "eitaa", "igap"] as const) {
-    const cfg = channel.relays[key];
-    if (!runtimeConfig.modules[key] || !cfg?.enabled || !cfg.target.trim()) continue;
-    const label = key === "rubika" ? "روبیکا" : key === "eitaa" ? "ایتا" : "آیگپ";
-    results.push({
+    const outcome = await sendToSingleDomesticRelay({
       key,
-      messenger: label,
-      ok: false,
-      detail: "ارسال مستقیم این پیام‌رسان نیاز به سرویس انتقال اختصاصی دارد.",
+      targetChatId: cfg.target.trim(),
+      text: formatted.output,
+      parseMode: formatted.parseMode,
+      mediaKind,
+      mediaBuffer,
     });
+    results.push(outcome);
   }
 
   return results;
+}
+
+export async function testDomesticRelayConnection(options: {
+  key: DomesticMessengerKey;
+  target: string;
+}): Promise<RuntimeRelayOutcome> {
+  const sampleText = `🧪 پیام تست اتصال از ${runtimeConfig.botName}`;
+  return sendToSingleDomesticRelay({
+    key: options.key,
+    targetChatId: options.target.trim(),
+    text: sampleText,
+    parseMode: "plain",
+  });
 }
 
 function buildInlineKeyboardFromButtons(buttons: BotButtonItem[]): OutboundInlineButton[][] {
@@ -918,18 +1202,133 @@ interface TelegramUpdate {
 interface InboundMedia {
   kind: "photo" | "video" | "animation" | "document";
   fileId: string;
+  mime?: string;
 }
 
 function extractInboundMedia(msg: TelegramUpdate["message"]): InboundMedia | undefined {
   if (!msg) return undefined;
   if (msg.photo && msg.photo.length > 0) {
     const largest = msg.photo[msg.photo.length - 1];
-    if (largest?.file_id) return { kind: "photo", fileId: largest.file_id };
+    if (largest?.file_id) return { kind: "photo", fileId: largest.file_id, mime: "image/jpeg" };
   }
-  if (msg.video?.file_id) return { kind: "video", fileId: msg.video.file_id };
-  if (msg.animation?.file_id) return { kind: "animation", fileId: msg.animation.file_id };
-  if (msg.document?.file_id) return { kind: "document", fileId: msg.document.file_id };
+  if (msg.video?.file_id) {
+    return { kind: "video", fileId: msg.video.file_id, mime: msg.video.mime_type || "video/mp4" };
+  }
+  if (msg.animation?.file_id) {
+    return {
+      kind: "animation",
+      fileId: msg.animation.file_id,
+      mime: msg.animation.mime_type || "video/mp4",
+    };
+  }
+  if (msg.document?.file_id) {
+    const docMime = (msg.document.mime_type || "").toLowerCase();
+    const docName = (msg.document.file_name || "").toLowerCase();
+    if (/^image\/(png|jpe?g|webp)$/.test(docMime) || /\.(png|jpe?g|webp)$/.test(docName)) {
+      return { kind: "photo", fileId: msg.document.file_id, mime: docMime || "image/png" };
+    }
+    if (docMime.startsWith("video/") || /\.(mp4|mov)$/.test(docName)) {
+      return { kind: "video", fileId: msg.document.file_id, mime: docMime || "video/mp4" };
+    }
+    return { kind: "document", fileId: msg.document.file_id, mime: docMime };
+  }
   return undefined;
+}
+
+async function downloadTelegramFileBuffer(
+  fileId: string,
+  kind: InboundMedia["kind"]
+): Promise<MediaBufferInput | null> {
+  if (!settings.telegramBotToken) return null;
+  const infoRes = await callTelegramApi<{ file_path?: string; file_size?: number }>(
+    "getFile",
+    { file_id: fileId },
+    12_000
+  );
+  const filePath = infoRes.result?.file_path;
+  if (!infoRes.ok || !filePath) return null;
+  if ((infoRes.result?.file_size ?? 0) > 20 * 1024 * 1024) {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  try {
+    const res = await fetch(
+      `${settings.telegramApiBaseUrl}/file/bot${encodeURIComponent(settings.telegramBotToken)}/${filePath}`,
+      { signal: controller.signal }
+    );
+    if (!res.ok) return null;
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) return null;
+    const pathExt = path.extname(filePath).replace(/^\./, "").toLowerCase();
+    const ext = pathExt || (kind === "photo" ? "jpg" : "mp4");
+    const mime =
+      ext === "png"
+        ? "image/png"
+        : ext === "webp"
+          ? "image/webp"
+          : ext === "mov"
+            ? "video/quicktime"
+            : kind === "photo"
+              ? "image/jpeg"
+              : "video/mp4";
+    return { buffer, ext, mime };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function prepareWatermarkedMediaForChannel(options: {
+  ch: ChannelConfig;
+  inboundMedia?: InboundMedia;
+  seed: number;
+  downloadPromise: () => Promise<MediaBufferInput | null>;
+  wmCache: Map<string, Promise<MediaBufferAttachment | undefined>>;
+}): Promise<MediaBufferAttachment | undefined> {
+  const { ch, inboundMedia, seed, downloadPromise, wmCache } = options;
+  if (!inboundMedia || inboundMedia.kind === "document") return undefined;
+  const wm = ch.watermark;
+  if (!wm?.enabled) return undefined;
+  const isImageWm = wm.mode === "image" && Boolean(wm.imageDataUrl?.trim());
+  const isTextWm = wm.mode !== "image" && Boolean(wm.text?.trim());
+  if (!isImageWm && !isTextWm) return undefined;
+
+  const resolvedPos = resolveWatermarkPosition(wm.position, seed);
+  const cacheKey = JSON.stringify({
+    kind: inboundMedia.kind,
+    mode: isImageWm ? "image" : "text",
+    text: wm.text,
+    img: wm.imageDataUrl || "",
+    pos: resolvedPos,
+    op: wm.opacity,
+    sz: wm.size ?? 100,
+  });
+
+  const existing = wmCache.get(cacheKey);
+  if (existing) return existing;
+
+  const task = (async (): Promise<MediaBufferAttachment | undefined> => {
+    const raw = await downloadPromise();
+    if (!raw) return undefined;
+    const res = await applyChannelWatermarkToMedia({
+      input: raw,
+      mediaKind: inboundMedia.kind as "photo" | "video" | "animation",
+      watermark: { ...wm, position: resolvedPos },
+      seed,
+    });
+    if (!res.applied) return undefined;
+    return {
+      buffer: res.buffer,
+      filename: `dastyar-${inboundMedia.kind}.${res.ext}`,
+      mime: res.mime,
+    };
+  })();
+
+  wmCache.set(cacheKey, task);
+  return task;
 }
 
 function formatChannelCardHeader(ch: ChannelConfig): string {
@@ -1032,11 +1431,28 @@ async function sendCleanupRulesMenu(chatId: number, ch: ChannelConfig): Promise<
       },
     ]);
   }
+  rows.push([{ text: "➕ افزودن عبارت حذفی سفارشی", callback_data: "rule:add_custom" }]);
+  if (ch.cleanup.customRules.length > 0) {
+    rows.push([
+      {
+        text: `🗑 حذف آخرین عبارت سفارشی (${ch.cleanup.customRules.length})`,
+        callback_data: "rule:del_last_custom",
+      },
+    ]);
+  }
   rows.push([{ text: "🔙 بازگشت به تنظیمات کانال", callback_data: `ch:open:${ch.id.slice(0, 48)}` }]);
+
+  const customPreview =
+    ch.cleanup.customRules.length > 0
+      ? `\n\n📌 <b>قواعد سفارشی فعال (${ch.cleanup.customRules.length}):</b>\n${ch.cleanup.customRules
+          .slice(0, 6)
+          .map((r) => `• <code>${escapeHtml(r.pattern)}</code> (${r.scope === "line" ? "کل خط" : "فقط عبارت"})`)
+          .join("\n")}`
+      : "";
 
   await callTelegramApi("sendMessage", {
     chat_id: chatId,
-    text: `🧹 <b>قواعد پاکسازی متن — ${escapeHtml(ch.name)}</b>\nروی هر قاعده بزنید تا بین حالت‌های <i>خاموش ← حذف کل خط ← حذف فقط عبارت</i> جابه‌جا شود:`,
+    text: `🧹 <b>قواعد پاکسازی متن — ${escapeHtml(ch.name)}</b>\nروی هر قاعده بزنید تا بین حالت‌های <i>خاموش ← حذف کل خط ← حذف فقط عبارت</i> جابه‌جا شود:${customPreview}`,
     parse_mode: "HTML",
     reply_markup: { inline_keyboard: rows },
   });
@@ -1078,6 +1494,7 @@ async function sendChannelRelayDetail(
       },
     ],
     [{ text: "✏️ ثبت / تغییر آی‌دی مقصد", callback_data: `chrel:target:${key}` }],
+    [{ text: "🧪 ارسال تست اتصال", callback_data: `chrel:test:${key}` }],
     [{ text: "🔙 بازگشت به تنظیمات کانال", callback_data: `ch:open:${ch.id.slice(0, 48)}` }],
   ];
 
@@ -1303,7 +1720,8 @@ async function publishPostToChannel(
   ch: ChannelConfig,
   rawText: string,
   source: "web" | "telegram",
-  media?: InboundMedia
+  media?: InboundMedia,
+  watermarkedBuffer?: MediaBufferAttachment
 ): Promise<string> {
   const hasMedia = Boolean(media);
   const formatted = formatCaption({
@@ -1323,6 +1741,7 @@ async function publishPostToChannel(
         chatId: ch.chatId,
         mediaType: media.kind,
         mediaSource: media.fileId,
+        mediaBuffer: watermarkedBuffer,
         caption: formatted.output,
         parseMode: formatted.parseMode,
         mediaPosition: ch.mediaPosition || "top",
@@ -1342,14 +1761,17 @@ async function publishPostToChannel(
     (media ? `[رسانه ${media.kind}]` : "[بدون متن]");
 
   if (sent.ok) {
-    const relays = rawText.trim()
-      ? await dispatchDomesticRelays({
-          rawText,
-          hasMedia,
-          channel: ch,
-          defaultSignature: runtimeConfig.defaultChannelSignature,
-        })
-      : [];
+    const relays =
+      rawText.trim() || hasMedia
+        ? await dispatchDomesticRelays({
+            rawText,
+            hasMedia,
+            channel: ch,
+            defaultSignature: runtimeConfig.defaultChannelSignature,
+            mediaKind: media?.kind,
+            mediaBuffer: watermarkedBuffer,
+          })
+        : [];
     recordRuntimePublication({
       source,
       channelId: ch.id,
@@ -1361,9 +1783,7 @@ async function publishPostToChannel(
       errorMessage: "",
       relays,
     });
-    const lines = [
-      `✅ <b>${escapeHtml(ch.name)}</b>: منتشر شد (<code>#${sent.result?.message_id ?? "-"}</code>)`,
-    ];
+    const lines = [`✅ <b>${escapeHtml(ch.name)}</b>: منتشر شد`];
     for (const r of relays) {
       lines.push(`  ↳ ${r.ok ? "✅" : "⚠️"} ${escapeHtml(r.messenger)}: ${escapeHtml(r.detail)}`);
     }
@@ -1738,6 +2158,35 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       return;
     }
 
+    if (data === "rule:add_custom") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      if (ch.cleanup.customRules.length >= 20) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: "⚠️ حداکثر ۲۰ قاعده سفارشی برای هر کانال مجاز است.",
+        });
+        return;
+      }
+      session.pendingAction = { type: "add_custom_rule", channelId: ch.id };
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text: "➕ کلمه یا عبارتی که می‌خواهید در پیام‌های <b>" + escapeHtml(ch.name) + "</b> حذف شود را بفرستید (برای حذف کل خط حاوی آن عبارت، پیش از عبارت علامت <code>!</code> بگذارید):",
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    if (data === "rule:del_last_custom") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      if (ch.cleanup.customRules.length > 0) {
+        ch.cleanup.customRules.pop();
+      }
+      await sendCleanupRulesMenu(chatId, ch);
+      return;
+    }
+
     if (data.startsWith("rule:cycle:")) {
       const ch = getSelectedChannel(session);
       const key = data.slice("rule:cycle:".length) as NamedRuleKey;
@@ -1788,6 +2237,28 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
         await callTelegramApi("sendMessage", {
           chat_id: chatId,
           text: `${g.emoji} شناسه کانال مقصد <b>${g.nameFa}</b> را ارسال کنید.\nنمونه: <code>${escapeHtml(g.targetPlaceholder)}</code>\nبرای غیرفعال‌کردن کلمه <code>خاموش</code> را بفرستید.`,
+          parse_mode: "HTML",
+        });
+      }
+      return;
+    }
+
+    if (data.startsWith("chrel:test:")) {
+      const ch = getSelectedChannel(session);
+      const key = data.slice("chrel:test:".length) as DomesticMessengerKey;
+      if (ch && ch.relays[key]) {
+        const target = ch.relays[key].target.trim();
+        if (!target) {
+          await callTelegramApi("sendMessage", {
+            chat_id: chatId,
+            text: "⚠️ ابتدا آی‌دی کانال مقصد این پیام‌رسان را ثبت کنید.",
+          });
+          return;
+        }
+        const outcome = await testDomesticRelayConnection({ key, target });
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: `${outcome.ok ? "✅" : "❌"} <b>نتیجه تست ${escapeHtml(outcome.messenger)}:</b> ${escapeHtml(outcome.detail)}`,
           parse_mode: "HTML",
         });
       }
@@ -1891,6 +2362,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
             [{ text: `${ch.isDefault ? "⭐" : "⬜"} تغییر وضعیت پیش‌فرض`, callback_data: "chdel:default" }],
             [{ text: `${ch.silentMode ? "🔇" : "🔔"} تغییر ارسال بی‌صدا`, callback_data: "chdel:silent" }],
             [{ text: `${ch.disableWebPagePreview ? "🚫" : "🔗"} تغییر پیش‌نمایش لینک`, callback_data: "chdel:preview" }],
+            [{ text: "🗑 حذف این کانال از ربات", callback_data: "chdel:delete_confirm" }],
             [{ text: "🔙 بازگشت به کانال", callback_data: `ch:open:${ch.id.slice(0, 48)}` }],
           ],
         },
@@ -1913,6 +2385,15 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
         ch.mediaPosition = ch.mediaPosition === "bottom" ? "top" : "bottom";
       }
       await sendScreen(chatId, "channel_menu", `✅ تنظیمات انتشار بروزرسانی شد.\n\n${formatChannelCardHeader(ch)}`);
+      return;
+    }
+
+    if (data === "chdel:delete_confirm") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      runtimeConfig.channels = runtimeConfig.channels.filter((item) => item.id !== ch.id);
+      session.selectedChannelId = runtimeConfig.channels[0]?.id ?? null;
+      await sendChannelsList(chatId);
       return;
     }
 
@@ -2228,7 +2709,18 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/help" });
     await callTelegramApi("sendMessage", {
       chat_id: chatId,
-      text: `📖 <b>راهنمای سریع ${escapeHtml(runtimeConfig.botName)}</b>\n\n• /menu — 🏠 منوی اصلی\n• /channels — 📡 مدیریت و افزودن کانال‌ها\n• /messengers — 🌐 راهنمای فعال‌سازی پیام‌رسان‌های داخلی\n• /reports — 📊 گزارش جامع انتشار\n• /admin — 🛡 پنل مدیریت کل`,
+      text: `📖 <b>راهنمای سریع ${escapeHtml(runtimeConfig.botName)}</b>\n\n• /menu — 🏠 منوی اصلی\n• /channels — 📡 مدیریت و افزودن کانال‌ها\n• /messengers — 🌐 راهنمای فعال‌سازی پیام‌رسان‌های داخلی\n• /reports — 📊 گزارش جامع انتشار\n• /myid — 🪪 دریافت شناسه عددی تلگرام شما\n• /admin — 🛡 پنل مدیریت کل`,
+      parse_mode: "HTML",
+    });
+    return;
+  }
+
+  if (/^\/myid(?:@\w+)?(?:\s|$)/i.test(text)) {
+    session.pendingAction = null;
+    recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/myid" });
+    await callTelegramApi("sendMessage", {
+      chat_id: chatId,
+      text: `🪪 شناسه عددی تلگرام شما:\n<code>${userId}</code>\n\nبرای فعال‌سازی دستور /admin، این عدد را در پنل مدیریت کل وارد و ذخیره کنید.`,
       parse_mode: "HTML",
     });
     return;
@@ -2413,6 +2905,25 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       return;
     }
 
+    if (action.type === "add_custom_rule") {
+      const ch = runtimeConfig.channels.find((c) => c.id === action.channelId);
+      if (!ch) return sendChannelsList(chatId);
+      const rawLineMode = text.startsWith("!");
+      const cleanPattern = (rawLineMode ? text.slice(1) : text).trim().slice(0, 160);
+      if (cleanPattern) {
+        ch.cleanup.customRules.push({
+          id: `cr-${Date.now().toString(36)}`,
+          label: cleanPattern.slice(0, 30),
+          pattern: cleanPattern,
+          isRegex: false,
+          scope: rawLineMode ? "line" : "match",
+          enabled: true,
+        });
+      }
+      await sendCleanupRulesMenu(chatId, ch);
+      return;
+    }
+
     if (action.type === "edit_relay_target") {
       const ch = runtimeConfig.channels.find((c) => c.id === action.channelId);
       if (ch && ch.relays[action.messenger]) {
@@ -2486,7 +2997,18 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     summary: `ارسال پیام${inboundMedia ? ` (${inboundMedia.kind})` : ""} به ${targets.length} کانال پیش‌فرض`,
   });
 
-  // 1. Reply directly under the user's message with the transformed output preview
+  const msgSeed = typeof msg.message_id === "number" ? msg.message_id : Date.now();
+  let downloadedPromise: Promise<MediaBufferInput | null> | null = null;
+  const getDownloadedInbound = () => {
+    if (!inboundMedia) return Promise.resolve(null);
+    if (!downloadedPromise) {
+      downloadedPromise = downloadTelegramFileBuffer(inboundMedia.fileId, inboundMedia.kind);
+    }
+    return downloadedPromise;
+  };
+  const wmCache = new Map<string, Promise<MediaBufferAttachment | undefined>>();
+
+  // 1. Reply directly under the user's message with the transformed output + watermarked media preview
   const previewChannel = targets[0];
   const previewFormatted = formatCaption({
     rawText: text,
@@ -2494,6 +3016,13 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     defaultChannelSignature: runtimeConfig.defaultChannelSignature,
     messenger: "telegram",
     hasMedia: Boolean(inboundMedia),
+  });
+  const previewWmBuffer = await prepareWatermarkedMediaForChannel({
+    ch: previewChannel,
+    inboundMedia,
+    seed: msgSeed,
+    downloadPromise: getDownloadedInbound,
+    wmCache,
   });
 
   if (inboundMedia) {
@@ -2503,6 +3032,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       chatId,
       mediaType: inboundMedia.kind,
       mediaSource: inboundMedia.fileId,
+      mediaBuffer: previewWmBuffer,
       caption: previewCaption,
       parseMode: previewFormatted.output.trim() ? previewFormatted.parseMode : "HTML",
       mediaPosition: previewChannel.mediaPosition || "top",
@@ -2516,17 +3046,24 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     await callTelegramApi("sendMessage", {
       chat_id: chatId,
       text: previewText,
-      parse_mode: previewFormatted.output.trim() && previewFormatted.parseMode === "HTML" ? "HTML" : "HTML",
+      parse_mode: "HTML",
       disable_web_page_preview: Boolean(previewChannel.disableWebPagePreview),
       reply_to_message_id: msg.message_id,
       allow_sending_without_reply: true,
     });
   }
 
-  // 2. Publish the formatted post (preserving photo/video/animation/document) to all target channels
+  // 2. Publish the formatted + watermarked post to all target channels
   const reportLines: string[] = [];
   for (const ch of targets) {
-    reportLines.push(await publishPostToChannel(ch, text, "telegram", inboundMedia));
+    const chWmBuffer = await prepareWatermarkedMediaForChannel({
+      ch,
+      inboundMedia,
+      seed: msgSeed,
+      downloadPromise: getDownloadedInbound,
+      wmCache,
+    });
+    reportLines.push(await publishPostToChannel(ch, text, "telegram", inboundMedia, chWmBuffer));
   }
 
   // 3. Send publish status report also linked to the user's message

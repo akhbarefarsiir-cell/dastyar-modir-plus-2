@@ -62,24 +62,24 @@ async function applyWatermarkToImageDataUrl(
   baseDataUrl: string,
   channel: ChannelConfig,
   seed: number
-): Promise<string> {
+): Promise<{ dataUrl: string; applied: boolean }> {
   const wm = channel.watermark;
-  if (!wm.enabled) return baseDataUrl;
+  if (!wm.enabled) return { dataUrl: baseDataUrl, applied: false };
   const hasImageWm = wm.mode === "image" && Boolean(wm.imageDataUrl?.trim());
   const hasTextWm = wm.mode !== "image" && Boolean(wm.text.trim());
-  if (!hasImageWm && !hasTextWm) return baseDataUrl;
+  if (!hasImageWm && !hasTextWm) return { dataUrl: baseDataUrl, applied: false };
 
   try {
     const baseImg = await loadImageElement(baseDataUrl);
     const width = baseImg.naturalWidth || baseImg.width;
     const height = baseImg.naturalHeight || baseImg.height;
-    if (!width || !height) return baseDataUrl;
+    if (!width || !height) return { dataUrl: baseDataUrl, applied: false };
 
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext("2d");
-    if (!ctx) return baseDataUrl;
+    if (!ctx) return { dataUrl: baseDataUrl, applied: false };
 
     ctx.drawImage(baseImg, 0, 0, width, height);
 
@@ -105,11 +105,12 @@ async function applyWatermarkToImageDataUrl(
       ctx.drawImage(logo, x, y, drawW, finalH);
     } else if (hasTextWm) {
       const fontSize = Math.max(14, Math.round(Math.min(width, height) * 0.042 * scale));
+      const text = wm.text.trim();
+      const hasRtl = /[\u0600-\u06FF\u0750-\u077F]/.test(text);
       ctx.font = `700 ${fontSize}px sans-serif`;
       ctx.textBaseline = "top";
-      ctx.direction = "ltr";
+      ctx.direction = hasRtl ? "rtl" : "ltr";
       ctx.textAlign = "left";
-      const text = wm.text.trim();
       const metrics = ctx.measureText(text);
       const padX = Math.max(10, Math.round(fontSize * 0.65));
       const padY = Math.max(6, Math.round(fontSize * 0.35));
@@ -128,9 +129,9 @@ async function applyWatermarkToImageDataUrl(
     }
 
     ctx.restore();
-    return canvas.toDataURL("image/jpeg", 0.92);
+    return { dataUrl: canvas.toDataURL("image/jpeg", 0.92), applied: true };
   } catch {
-    return baseDataUrl;
+    return { dataUrl: baseDataUrl, applied: false };
   }
 }
 
@@ -344,6 +345,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
       }
 
       let outboundMediaData = effectiveMediaUrl;
+      let watermarkAppliedOnClient = false;
       if (
         hasAttachedMedia &&
         effectiveMediaType === "photo" &&
@@ -351,11 +353,13 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
         effectiveChannel.watermark.enabled &&
         mediaData.startsWith("data:")
       ) {
-        outboundMediaData = await applyWatermarkToImageDataUrl(
+        const wmRes = await applyWatermarkToImageDataUrl(
           mediaData,
           effectiveChannel,
           randomWatermarkSeed
         );
+        outboundMediaData = wmRes.dataUrl;
+        watermarkAppliedOnClient = wmRes.applied;
       }
 
       const res = await authedFetch("/api/telegram/publish", {
@@ -371,6 +375,11 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
           mediaType: hasAttachedMedia ? effectiveMediaType : undefined,
           mediaData: hasAttachedMedia ? outboundMediaData : undefined,
           mediaPosition,
+          applyWatermark:
+            hasAttachedMedia && burnWatermarkOnUpload && effectiveChannel.watermark.enabled,
+          watermarkApplied: watermarkAppliedOnClient,
+          watermarkSeed: randomWatermarkSeed,
+          watermark: effectiveChannel.watermark,
         }),
       });
       const data = (await res.json()) as {
@@ -690,17 +699,6 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                     </div>
                   </div>
                 </div>
-                {mediaType === "photo" && activeChannel.watermark.enabled && (
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={burnWatermarkOnUpload}
-                      onChange={(e) => setBurnWatermarkOnUpload(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-sky-600"
-                    />
-                    <span>درج خودکار واترمارک روی عکس</span>
-                  </label>
-                )}
               </div>
             ) : (
               <input
@@ -711,6 +709,23 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                 placeholder="یا نشانی مستقیم عکس/ویدیو (https://...)"
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 placeholder:text-slate-400 focus:border-sky-600 focus:outline-none"
               />
+            )}
+
+            {hasAttachedMedia && activeChannel.watermark.enabled && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-[11px]">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={burnWatermarkOnUpload}
+                    onChange={(e) => setBurnWatermarkOnUpload(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-sky-600"
+                  />
+                  <span>درج خودکار واترمارک (متن/PNG) روی عکس و ویدیو</span>
+                </label>
+                {effectiveMediaType === "video" && (
+                  <span className="text-slate-500">واترمارک ویدیو روی سرور هنگام ارسال اعمال می‌شود</span>
+                )}
+              </div>
             )}
 
             <div className="grid grid-cols-1 gap-3 border-t border-slate-200/80 pt-3 sm:grid-cols-2">

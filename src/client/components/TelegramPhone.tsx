@@ -366,11 +366,11 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
                   className="h-full w-full object-cover"
                 />
               )}
-              {!isVideoMedia && channel.watermark.enabled && hasImageWatermark && (
+              {channel.watermark.enabled && hasImageWatermark && (
                 <img
                   src={wmImageUrl}
                   alt="واترمارک تصویری کانال"
-                  className={`pointer-events-none absolute object-contain drop-shadow-sm transition-all ${WM_POSITION_CLASSES[resolvedWmPos]}`}
+                  className={`pointer-events-none absolute z-10 object-contain drop-shadow-sm transition-all ${WM_POSITION_CLASSES[resolvedWmPos]}`}
                   style={{
                     opacity: watermarkOpacity,
                     height: `${Math.round(44 * wmScale)}px`,
@@ -378,10 +378,10 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
                   }}
                 />
               )}
-              {!isVideoMedia && channel.watermark.enabled && hasTextWatermark && (
+              {channel.watermark.enabled && hasTextWatermark && (
                 <span
-                  dir="ltr"
-                  className={`pointer-events-none absolute rounded bg-slate-950/60 text-left font-bold text-white transition-all ${WM_POSITION_CLASSES[resolvedWmPos]}`}
+                  dir={/[\u0600-\u06FF]/.test(channel.watermark.text) ? "rtl" : "ltr"}
+                  className={`pointer-events-none absolute z-10 rounded bg-slate-950/60 text-left font-bold text-white transition-all ${WM_POSITION_CLASSES[resolvedWmPos]}`}
                   style={{
                     opacity: watermarkOpacity,
                     fontSize: `${Math.round(12 * wmScale)}px`,

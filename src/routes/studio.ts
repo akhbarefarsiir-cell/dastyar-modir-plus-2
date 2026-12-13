@@ -7,17 +7,29 @@ import {
 } from "../firebaseAuth.js";
 import {
   DEFAULT_BOT_USERNAME,
+  DOMESTIC_MESSENGERS,
   formatCaption,
   isValidTelegramChatId,
+  isValidWatermarkImageUrl,
   safeExternalUrl,
+  type DomesticMessengerKey,
   type MediaPosition,
   type MessengerKey,
   type StudioConfig,
+  type WatermarkConfig,
+  type WatermarkPosition,
 } from "../shared/studio.js";
+import {
+  applyChannelWatermarkToMedia,
+  decodeDataUrlBuffer,
+  resolveMediaBuffer,
+} from "../mediaWatermark.js";
 import {
   callTelegramApi,
   dispatchDomesticRelays,
   getPollingStatus,
+  getRelayCredentialsSummary,
+  getRelayTokenConfigured,
   getRuntimeConfig,
   getRuntimeEvents,
   getRuntimeReportSummary,
@@ -29,10 +41,13 @@ import {
   resolveWebhookEndpointUrl,
   resolveWebhookSecret,
   sendTelegramMediaPost,
+  setRelayCredentials,
   setRuntimeConfig,
   startTelegramPolling,
   stopTelegramPolling,
   syncTelegramBotCommands,
+  testDomesticRelayConnection,
+  type MediaBufferAttachment,
   type OutboundInlineButton,
   type ReportRangeKey,
   type RuntimeRelayOutcome,
@@ -97,6 +112,44 @@ function sanitizeInlineKeyboard(raw: unknown): OutboundInlineButton[][] | undefi
   return rows.length > 0 ? rows : undefined;
 }
 
+const VALID_WM_POSITIONS = new Set<WatermarkPosition>([
+  "bottom-right",
+  "bottom-left",
+  "top-right",
+  "top-left",
+  "center",
+  "random",
+]);
+
+function sanitizeWatermarkInput(raw: unknown): WatermarkConfig | null {
+  if (!isPlainObject(raw)) return null;
+  const mode = raw.mode === "image" ? "image" : "text";
+  const text = typeof raw.text === "string" ? raw.text.trim().slice(0, 80) : "";
+  const imageDataUrl =
+    typeof raw.imageDataUrl === "string" && isValidWatermarkImageUrl(raw.imageDataUrl)
+      ? raw.imageDataUrl.trim()
+      : "";
+  const position: WatermarkPosition =
+    typeof raw.position === "string" && VALID_WM_POSITIONS.has(raw.position as WatermarkPosition)
+      ? (raw.position as WatermarkPosition)
+      : "bottom-left";
+  const opacityNum = Number(raw.opacity);
+  const sizeNum = Number(raw.size);
+  return {
+    enabled: Boolean(raw.enabled),
+    mode,
+    text,
+    imageDataUrl,
+    position,
+    opacity: Number.isFinite(opacityNum) ? Math.max(20, Math.min(100, Math.round(opacityNum))) : 75,
+    size: Number.isFinite(sizeNum) ? Math.max(50, Math.min(200, Math.round(sizeNum))) : 100,
+  };
+}
+
+function isValidDomesticMessenger(value: unknown): value is DomesticMessengerKey {
+  return typeof value === "string" && (DOMESTIC_MESSENGERS as string[]).includes(value);
+}
+
 // Public read-only status (never leaks tokens or secrets)
 studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
   let apiHost = "api.telegram.org";
@@ -122,13 +175,76 @@ studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
     channelsCount: getRuntimeConfig().channels.length,
     polling: getPollingStatus(),
     relaysConfigured: {
-      rubika: settings.rubikaBotToken.trim().length > 0,
-      bale: settings.baleBotToken.trim().length > 0,
-      eitaa: settings.eitaaBotToken.trim().length > 0,
-      soroush: settings.soroushBotToken.trim().length > 0,
-      igap: settings.igapBotToken.trim().length > 0,
+      rubika: getRelayTokenConfigured("rubika"),
+      bale: getRelayTokenConfigured("bale"),
+      eitaa: getRelayTokenConfigured("eitaa"),
+      soroush: getRelayTokenConfigured("soroush"),
+      igap: getRelayTokenConfigured("igap"),
     },
   });
+});
+
+// Masked server-side domestic messenger gateway credentials (admin only; never leaks raw tokens)
+studioRouter.get("/relays/credentials", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {
+  res.json({ ok: true, credentials: getRelayCredentialsSummary() });
+});
+
+studioRouter.post("/relays/credentials", requireFirebaseAdmin, (req: FirebaseAuthRequest, res: Response) => {
+  const key = req.body?.key;
+  if (!isValidDomesticMessenger(key)) {
+    res.status(422).json({ ok: false, error: "پیام‌رسان انتخاب‌شده معتبر نیست." });
+    return;
+  }
+
+  const clearToken = req.body?.clearToken === true;
+  const token = typeof req.body?.token === "string" ? req.body.token.trim() : undefined;
+  const relayUrlRaw = typeof req.body?.relayUrl === "string" ? req.body.relayUrl.trim() : undefined;
+
+  if (token && token.length > 300) {
+    res.status(422).json({ ok: false, error: "طول توکن بیش از حد مجاز است." });
+    return;
+  }
+  if (relayUrlRaw && safeExternalUrl(relayUrlRaw) === null) {
+    res.status(422).json({
+      ok: false,
+      error: "نشانی سرویس انتقال (Worker URL) باید یک آدرس معتبر https:// یا http:// باشد.",
+    });
+    return;
+  }
+
+  const credential = setRelayCredentials(key, {
+    token,
+    clearToken,
+    relayUrl: relayUrlRaw,
+  });
+
+  res.json({
+    ok: true,
+    credential,
+    relaysConfigured: {
+      rubika: getRelayTokenConfigured("rubika"),
+      bale: getRelayTokenConfigured("bale"),
+      eitaa: getRelayTokenConfigured("eitaa"),
+      soroush: getRelayTokenConfigured("soroush"),
+      igap: getRelayTokenConfigured("igap"),
+    },
+  });
+});
+
+studioRouter.post("/relays/test", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
+  const key = req.body?.key;
+  const target = typeof req.body?.target === "string" ? req.body.target.trim() : "";
+  if (!isValidDomesticMessenger(key)) {
+    res.status(422).json({ ok: false, error: "پیام‌رسان انتخاب‌شده معتبر نیست." });
+    return;
+  }
+  if (!target || target.length > 120) {
+    res.status(422).json({ ok: false, error: "شناسه کانال مقصد در پیام‌رسان را وارد کنید." });
+    return;
+  }
+
+  const outcome = await testDomesticRelayConnection({ key, target });
+  res.status(outcome.ok ? 200 : 400).json({ ok: outcome.ok, outcome });
 });
 
 // Live Bot identity + webhook status via real Telegram Bot API (requires signed-in user)
@@ -352,11 +468,60 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
   const parseMode = req.body?.parseMode === "plain" ? "plain" : "HTML";
   const inlineKeyboard = sanitizeInlineKeyboard(req.body?.inlineKeyboard);
 
+  const runtime = getRuntimeConfig();
+  const matchedChannel =
+    typeof req.body?.channelId === "string"
+      ? runtime.channels.find((c) => c.id === req.body.channelId)
+      : undefined;
+  const watermarkCfg = sanitizeWatermarkInput(req.body?.watermark) ?? matchedChannel?.watermark;
+  const shouldApplyServerWatermark =
+    hasMedia &&
+    req.body?.applyWatermark === true &&
+    req.body?.watermarkApplied !== true &&
+    Boolean(watermarkCfg?.enabled);
+  const hasEnabledRelays = Boolean(
+    matchedChannel &&
+      DOMESTIC_MESSENGERS.some(
+        (key) => runtime.modules[key] && matchedChannel.relays[key]?.enabled && matchedChannel.relays[key].target.trim()
+      )
+  );
+
+  let outboundMediaBuffer: MediaBufferAttachment | undefined;
+  if (hasMedia && mediaType && (shouldApplyServerWatermark || hasEnabledRelays)) {
+    const resolvedInput = mediaData.startsWith("data:")
+      ? decodeDataUrlBuffer(mediaData)
+      : await resolveMediaBuffer(mediaData);
+    if (resolvedInput) {
+      if (shouldApplyServerWatermark && watermarkCfg) {
+        const wmResult = await applyChannelWatermarkToMedia({
+          input: resolvedInput,
+          mediaKind: mediaType,
+          watermark: watermarkCfg,
+          seed: Number.isFinite(Number(req.body?.watermarkSeed))
+            ? Number(req.body.watermarkSeed)
+            : Date.now(),
+        });
+        outboundMediaBuffer = {
+          buffer: wmResult.buffer,
+          filename: `dastyar-media.${wmResult.ext}`,
+          mime: wmResult.mime,
+        };
+      } else {
+        outboundMediaBuffer = {
+          buffer: resolvedInput.buffer,
+          filename: `dastyar-media.${resolvedInput.ext}`,
+          mime: resolvedInput.mime,
+        };
+      }
+    }
+  }
+
   const result = hasMedia
     ? await sendTelegramMediaPost({
         chatId,
         mediaType: mediaType!,
         mediaSource: mediaData,
+        mediaBuffer: outboundMediaBuffer,
         caption: text,
         parseMode,
         mediaPosition,
@@ -404,19 +569,16 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
   }
 
   let relayResults: RuntimeRelayOutcome[] = [];
-  const runtime = getRuntimeConfig();
-  const matchedChannel =
-    typeof req.body?.channelId === "string"
-      ? runtime.channels.find((c) => c.id === req.body.channelId)
-      : undefined;
   const rawForRelay =
     typeof req.body?.rawText === "string" ? req.body.rawText.trim() : text;
-  if (matchedChannel && rawForRelay) {
+  if (matchedChannel && (rawForRelay || hasMedia)) {
     relayResults = await dispatchDomesticRelays({
       rawText: rawForRelay.slice(0, 4096),
       hasMedia,
       channel: matchedChannel,
       defaultSignature: runtime.defaultChannelSignature,
+      mediaKind: mediaType,
+      mediaBuffer: outboundMediaBuffer,
     });
   }
 

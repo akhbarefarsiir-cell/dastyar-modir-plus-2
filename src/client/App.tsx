@@ -527,10 +527,24 @@ export const App: React.FC = () => {
 
             {activeTab === "subscription" && (
               <SubscriptionPanel
+                isAdmin={isAdmin}
                 profile={profile}
                 workspace={workspace}
                 channels={channels}
                 relaysConfigured={relaysConfigured}
+                onRelaysConfiguredChange={setRelaysConfigured}
+                onChannelsChange={async (next) => {
+                  setChannels(next);
+                  if (isAdmin) {
+                    return syncRuntimeToServer({
+                      platform,
+                      screens,
+                      forceSubChannels,
+                      channels: next,
+                    });
+                  }
+                  return false;
+                }}
                 plans={plans}
                 requests={requests}
                 initialSelectedPlanId={pendingPlanId}

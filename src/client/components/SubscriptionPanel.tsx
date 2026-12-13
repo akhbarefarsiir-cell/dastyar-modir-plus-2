@@ -12,11 +12,16 @@ import {
 } from "../firestoreService";
 import { DomesticMessengerGuide } from "./DomesticMessengerGuide";
 
+type StoredChannel = ChannelConfig & { verifiedTitle: string };
+
 interface SubscriptionPanelProps {
+  isAdmin: boolean;
   profile: UserProfileDoc;
   workspace: WorkspaceDoc;
-  channels: ChannelConfig[];
+  channels: StoredChannel[];
   relaysConfigured: Record<DomesticMessengerKey, boolean>;
+  onRelaysConfiguredChange: (next: Record<DomesticMessengerKey, boolean>) => void;
+  onChannelsChange: (next: StoredChannel[]) => void | Promise<boolean>;
   plans: PlanDoc[];
   requests: SubscriptionRequestDoc[];
   initialSelectedPlanId: string | null;
@@ -44,10 +49,13 @@ const MODULE_ITEMS: Array<{
 ];
 
 export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
+  isAdmin,
   profile,
   workspace,
   channels,
   relaysConfigured,
+  onRelaysConfiguredChange,
+  onChannelsChange,
   plans,
   requests,
   initialSelectedPlanId,
@@ -244,12 +252,16 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
         </form>
       </section>
 
-      {/* Transparent step-by-step domestic messengers guide & instant toggles */}
+      {/* Transparent step-by-step domestic messengers guide, credentials & instant connection inputs */}
       <DomesticMessengerGuide
+        isAdmin={isAdmin}
+        workspaceId={workspace.id}
         relaysConfigured={relaysConfigured}
+        onRelaysConfiguredChange={onRelaysConfiguredChange}
         modules={modules}
         onToggleModule={(key, next) => void handleToggleModule(key, next)}
         channels={channels}
+        onChannelsChange={onChannelsChange}
         onGoToChannels={onGoToChannels}
       />
 
