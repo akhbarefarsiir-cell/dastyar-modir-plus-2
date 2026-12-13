@@ -1,5 +1,6 @@
 import { Save } from "lucide-react";
 import React, { useState } from "react";
+import type { ChannelConfig, DomesticMessengerKey } from "../../shared/studio";
 import {
   createSubscriptionRequest,
   PLAN_LABELS,
@@ -9,16 +10,19 @@ import {
   type UserProfileDoc,
   type WorkspaceDoc,
 } from "../firestoreService";
+import { DomesticMessengerGuide } from "./DomesticMessengerGuide";
 
 interface SubscriptionPanelProps {
   profile: UserProfileDoc;
   workspace: WorkspaceDoc;
-  channelCount: number;
+  channels: ChannelConfig[];
+  relaysConfigured: Record<DomesticMessengerKey, boolean>;
   plans: PlanDoc[];
   requests: SubscriptionRequestDoc[];
   initialSelectedPlanId: string | null;
   onWorkspaceChange: (next: WorkspaceDoc) => void;
   onRequestsChange: (next: SubscriptionRequestDoc[]) => void;
+  onGoToChannels: () => void;
 }
 
 const REQ_STATUS: Record<SubscriptionRequestDoc["status"], { label: string; cls: string }> = {
@@ -42,13 +46,16 @@ const MODULE_ITEMS: Array<{
 export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
   profile,
   workspace,
-  channelCount,
+  channels,
+  relaysConfigured,
   plans,
   requests,
   initialSelectedPlanId,
   onWorkspaceChange,
   onRequestsChange,
+  onGoToChannels,
 }) => {
+  const channelCount = channels.length;
   const [wsName, setWsName] = useState(workspace.name);
   const [defaultSig, setDefaultSig] = useState(workspace.defaultSignature);
   const [language, setLanguage] = useState<WorkspaceDoc["language"]>(workspace.language);
@@ -90,6 +97,16 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
     } finally {
       setSavingWs(false);
     }
+  };
+
+  const handleToggleModule = async (
+    key: DomesticMessengerKey | "transfer_bots",
+    enabled: boolean
+  ) => {
+    const nextModules = { ...modules, [key]: enabled };
+    setModules(nextModules);
+    await updateWorkspaceDoc(workspace.id, { modules: nextModules });
+    onWorkspaceChange({ ...workspace, modules: nextModules });
   };
 
   const handleSubmitRequest = async (e: React.FormEvent) => {
@@ -226,6 +243,15 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
           </div>
         </form>
       </section>
+
+      {/* Transparent step-by-step domestic messengers guide & instant toggles */}
+      <DomesticMessengerGuide
+        relaysConfigured={relaysConfigured}
+        modules={modules}
+        onToggleModule={(key, next) => void handleToggleModule(key, next)}
+        channels={channels}
+        onGoToChannels={onGoToChannels}
+      />
 
       {/* Upgrade Request */}
       <section className="rounded-xl border border-slate-200 bg-white p-6">

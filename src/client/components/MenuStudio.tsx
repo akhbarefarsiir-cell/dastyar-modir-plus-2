@@ -1,8 +1,9 @@
-import { Download, Plus, RotateCcw, Trash2, Upload } from "lucide-react";
+import { CornerDownLeft, Download, Layers, Plus, RotateCcw, Trash2, Upload } from "lucide-react";
 import React, { useRef, useState } from "react";
 import {
   SCREEN_ORDER,
   type BotButtonItem,
+  type BotSubmenuConfig,
   type MenuScreenId,
   type StudioConfig,
 } from "../../shared/studio";
@@ -11,6 +12,8 @@ interface MenuStudioProps {
   config: StudioConfig;
   activeScreen: MenuScreenId;
   onChangeScreen: (screen: MenuScreenId) => void;
+  activeSubmenuCallback?: string | null;
+  onChangeSubmenuCallback?: (cb: string | null) => void;
   onUpdateConfig: (updater: (prev: StudioConfig) => StudioConfig) => void;
   onResetDefaults: () => void;
   onExportJson: () => void;
@@ -21,6 +24,8 @@ export const MenuStudio: React.FC<MenuStudioProps> = ({
   config,
   activeScreen,
   onChangeScreen,
+  activeSubmenuCallback,
+  onChangeSubmenuCallback,
   onUpdateConfig,
   onResetDefaults,
   onExportJson,
@@ -33,8 +38,118 @@ export const MenuStudio: React.FC<MenuStudioProps> = ({
 
   const [newFsubTitle, setNewFsubTitle] = useState("");
   const [newFsubLink, setNewFsubLink] = useState("");
+  const [internalSubmenuCb, setInternalSubmenuCb] = useState<string | null>(null);
+  const [newSubBtnLabel, setNewSubBtnLabel] = useState("");
+  const [newSubBtnCallback, setNewSubBtnCallback] = useState("");
+  const [newSubBtnRow, setNewSubBtnRow] = useState(1);
 
   const screen = config.screens[activeScreen];
+  const submenus = screen.submenus ?? [];
+  const selectedSubmenuCb =
+    activeSubmenuCallback !== undefined ? activeSubmenuCallback : internalSubmenuCb;
+  const setSelectedSubmenuCb = (cb: string | null) => {
+    if (onChangeSubmenuCallback) {
+      onChangeSubmenuCallback(cb);
+    } else {
+      setInternalSubmenuCb(cb);
+    }
+  };
+  const activeSubmenu = submenus.find((s) => s.triggerCallback === selectedSubmenuCb) ?? null;
+
+  const updateSubmenu = (
+    triggerCallback: string,
+    updater: (sub: BotSubmenuConfig) => BotSubmenuConfig
+  ) => {
+    onUpdateConfig((prev) => ({
+      ...prev,
+      screens: {
+        ...prev.screens,
+        [activeScreen]: {
+          ...prev.screens[activeScreen],
+          submenus: (prev.screens[activeScreen].submenus ?? []).map((sub) =>
+            sub.triggerCallback === triggerCallback ? updater(sub) : sub
+          ),
+        },
+      },
+    }));
+  };
+
+  const handleCreateSubmenuForButton = (btn: BotButtonItem) => {
+    const existing = submenus.find((s) => s.triggerCallback === btn.callback);
+    if (existing) {
+      setSelectedSubmenuCb(existing.triggerCallback);
+      return;
+    }
+    const created: BotSubmenuConfig = {
+      id: `sub-${Date.now().toString(36)}`,
+      triggerCallback: btn.callback,
+      title: btn.label,
+      message: `<b>${btn.label}</b>\n\nمتن پیام زیرمنو را اینجا وارد کنید.`,
+      buttons: [
+        {
+          id: `sb-${Date.now().toString(36)}`,
+          label: "🔙 بازگشت",
+          callback: "submenu:back",
+          row: 1,
+          enabled: true,
+        },
+      ],
+    };
+    onUpdateConfig((prev) => ({
+      ...prev,
+      screens: {
+        ...prev.screens,
+        [activeScreen]: {
+          ...prev.screens[activeScreen],
+          submenus: [...(prev.screens[activeScreen].submenus ?? []), created],
+        },
+      },
+    }));
+    setSelectedSubmenuCb(created.triggerCallback);
+  };
+
+  const handleDeleteSubmenu = (triggerCallback: string) => {
+    onUpdateConfig((prev) => ({
+      ...prev,
+      screens: {
+        ...prev.screens,
+        [activeScreen]: {
+          ...prev.screens[activeScreen],
+          submenus: (prev.screens[activeScreen].submenus ?? []).filter(
+            (s) => s.triggerCallback !== triggerCallback
+          ),
+        },
+      },
+    }));
+    if (selectedSubmenuCb === triggerCallback) {
+      setSelectedSubmenuCb(null);
+    }
+  };
+
+  const handleAddSubButton = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSubmenu) return;
+    const label = newSubBtnLabel.trim();
+    if (!label) return;
+    const callback =
+      newSubBtnCallback.trim().replace(/\s+/g, "_").slice(0, 64) ||
+      `custom:${Date.now().toString(36)}`;
+    updateSubmenu(activeSubmenu.triggerCallback, (sub) => ({
+      ...sub,
+      buttons: [
+        ...sub.buttons,
+        {
+          id: `sb-${Date.now()}`,
+          label,
+          callback,
+          row: Math.max(1, Math.min(20, newSubBtnRow)),
+          enabled: true,
+        },
+      ],
+    }));
+    setNewSubBtnLabel("");
+    setNewSubBtnCallback("");
+  };
 
   const updateButton = (btnId: string, patch: Partial<BotButtonItem>) => {
     onUpdateConfig((prev) => ({
@@ -162,7 +277,10 @@ export const MenuStudio: React.FC<MenuStudioProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => onChangeScreen(id)}
+                onClick={() => {
+                  setSelectedSubmenuCb(null);
+                  onChangeScreen(id);
+                }}
                 className={`whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${
                   active
                     ? "bg-sky-600 text-white"
@@ -374,12 +492,16 @@ export const MenuStudio: React.FC<MenuStudioProps> = ({
                   <th className="py-2 pr-2">عنوان دکمه</th>
                   <th className="w-20 py-2 pr-2">ردیف</th>
                   <th className="py-2 pr-2">شناسه Callback</th>
+                  <th className="w-28 py-2 pr-2">زیرمنو</th>
                   <th className="w-10 py-2" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {screen.buttons.map((btn) => {
                   const gatedOff = btn.moduleGate && !config.modules[btn.moduleGate];
+                  const matchingSub = submenus.find((s) => s.triggerCallback === btn.callback);
+                  const isSubSelected = Boolean(matchingSub && selectedSubmenuCb === matchingSub.triggerCallback);
+                  const canHaveSubmenu = !btn.urlKind && btn.callback !== "fsub:check";
                   return (
                     <tr key={btn.id} className="hover:bg-slate-50/70">
                       <td className="py-2">
@@ -422,6 +544,25 @@ export const MenuStudio: React.FC<MenuStudioProps> = ({
                         <span className="font-mono text-xs text-slate-500" dir="ltr">
                           {btn.callback}
                         </span>
+                      </td>
+                      <td className="py-2 pr-2">
+                        {canHaveSubmenu ? (
+                          <button
+                            type="button"
+                            onClick={() => handleCreateSubmenuForButton(btn)}
+                            className={`whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
+                              isSubSelected
+                                ? "bg-sky-600 text-white"
+                                : matchingSub
+                                  ? "border border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
+                                  : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                            }`}
+                          >
+                            {matchingSub ? `زیرمنو (${matchingSub.buttons.length})` : "+ ساخت زیرمنو"}
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">لینک خارجی</span>
+                        )}
                       </td>
                       <td className="py-2 text-left">
                         <button
@@ -487,6 +628,247 @@ export const MenuStudio: React.FC<MenuStudioProps> = ({
             <span>افزودن</span>
           </button>
         </form>
+      </section>
+
+      {/* Hierarchical Submenu Tree Editor */}
+      <section className="p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+              <Layers className="h-4 w-4 text-sky-600" />
+              <span>زیرمنوهای صفحه «{screen.title}»</span>
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              روی هر زیرمنو کلیک کنید تا هم‌زمان در گوشی شبیه‌ساز باز شود و پیام و دکمه‌های آن را ویرایش کنید.
+            </p>
+          </div>
+          {activeSubmenu && (
+            <button
+              type="button"
+              onClick={() => setSelectedSubmenuCb(null)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <CornerDownLeft className="h-3.5 w-3.5" />
+              <span>بازگشت به نمای اصلی صفحه</span>
+            </button>
+          )}
+        </div>
+
+        {submenus.length === 0 ? (
+          <p className="mt-3 text-xs text-slate-500">
+            برای این صفحه زیرمنویی تعریف نشده است. از ستون «زیرمنو» در جدول بالا دکمه «+ ساخت زیرمنو» را بزنید.
+          </p>
+        ) : (
+          <div className="mt-4 flex flex-wrap gap-1.5">
+            {submenus.map((sub) => {
+              const selected = activeSubmenu?.triggerCallback === sub.triggerCallback;
+              return (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => setSelectedSubmenuCb(selected ? null : sub.triggerCallback)}
+                  className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    selected
+                      ? "bg-sky-600 text-white"
+                      : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  {sub.title} ({sub.buttons.length})
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {activeSubmenu && (
+          <div className="mt-4 space-y-4 rounded-xl border border-sky-200 bg-sky-50/40 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block text-xs font-semibold text-slate-700">
+                  <span>عنوان زیرمنو</span>
+                  <input
+                    type="text"
+                    value={activeSubmenu.title}
+                    onChange={(e) =>
+                      updateSubmenu(activeSubmenu.triggerCallback, (sub) => ({
+                        ...sub,
+                        title: e.target.value,
+                      }))
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-sky-600 focus:outline-none"
+                  />
+                </label>
+                <div className="block text-xs font-semibold text-slate-700">
+                  <span>شناسه متصل به دکمه والد (Trigger)</span>
+                  <div
+                    dir="ltr"
+                    className="mt-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-600"
+                  >
+                    {activeSubmenu.triggerCallback}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleDeleteSubmenu(activeSubmenu.triggerCallback)}
+                className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>حذف زیرمنو</span>
+              </button>
+            </div>
+
+            <label className="block text-xs font-semibold text-slate-700">
+              <span>متن پیام زیرمنو (HTML)</span>
+              <textarea
+                rows={4}
+                value={activeSubmenu.message}
+                onChange={(e) =>
+                  updateSubmenu(activeSubmenu.triggerCallback, (sub) => ({
+                    ...sub,
+                    message: e.target.value,
+                  }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-3 text-sm leading-7 text-slate-900 focus:border-sky-600 focus:outline-none"
+              />
+            </label>
+
+            <div>
+              <h3 className="mb-2 text-xs font-bold text-slate-800">دکمه‌های داخل این زیرمنو</h3>
+              <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                <table className="w-full text-right text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
+                      <th className="w-10 px-2 py-2">نمایش</th>
+                      <th className="px-2 py-2">عنوان دکمه</th>
+                      <th className="w-20 px-2 py-2">ردیف</th>
+                      <th className="px-2 py-2">Callback</th>
+                      <th className="w-10 px-2 py-2" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {activeSubmenu.buttons.map((sbtn) => (
+                      <tr key={sbtn.id}>
+                        <td className="px-2 py-2 text-center">
+                          <input
+                            type="checkbox"
+                            checked={sbtn.enabled}
+                            onChange={(e) =>
+                              updateSubmenu(activeSubmenu.triggerCallback, (sub) => ({
+                                ...sub,
+                                buttons: sub.buttons.map((b) =>
+                                  b.id === sbtn.id ? { ...b, enabled: e.target.checked } : b
+                                ),
+                              }))
+                            }
+                            className="h-4 w-4 accent-sky-600"
+                          />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input
+                            type="text"
+                            value={sbtn.label}
+                            onChange={(e) =>
+                              updateSubmenu(activeSubmenu.triggerCallback, (sub) => ({
+                                ...sub,
+                                buttons: sub.buttons.map((b) =>
+                                  b.id === sbtn.id ? { ...b, label: e.target.value } : b
+                                ),
+                              }))
+                            }
+                            className="w-full min-w-[140px] rounded border border-transparent px-2 py-1 text-xs font-semibold text-slate-900 hover:border-slate-200 focus:border-sky-600 focus:outline-none"
+                          />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input
+                            type="number"
+                            min={1}
+                            max={20}
+                            value={sbtn.row}
+                            onChange={(e) =>
+                              updateSubmenu(activeSubmenu.triggerCallback, (sub) => ({
+                                ...sub,
+                                buttons: sub.buttons.map((b) =>
+                                  b.id === sbtn.id
+                                    ? { ...b, row: Math.max(1, Math.min(20, Number(e.target.value) || 1)) }
+                                    : b
+                                ),
+                              }))
+                            }
+                            className="w-16 rounded border border-slate-200 px-2 py-1 font-mono text-xs tabular-nums"
+                          />
+                        </td>
+                        <td className="px-2 py-2">
+                          <input
+                            type="text"
+                            dir="ltr"
+                            value={sbtn.callback}
+                            onChange={(e) =>
+                              updateSubmenu(activeSubmenu.triggerCallback, (sub) => ({
+                                ...sub,
+                                buttons: sub.buttons.map((b) =>
+                                  b.id === sbtn.id ? { ...b, callback: e.target.value } : b
+                                ),
+                              }))
+                            }
+                            className="w-full min-w-[120px] rounded border border-transparent px-2 py-1 font-mono text-xs text-slate-600 hover:border-slate-200 focus:border-sky-600 focus:outline-none"
+                          />
+                        </td>
+                        <td className="px-2 py-2 text-left">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateSubmenu(activeSubmenu.triggerCallback, (sub) => ({
+                                ...sub,
+                                buttons: sub.buttons.filter((b) => b.id !== sbtn.id),
+                              }))
+                            }
+                            className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <form onSubmit={handleAddSubButton} className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-12">
+                <input
+                  type="text"
+                  value={newSubBtnLabel}
+                  onChange={(e) => setNewSubBtnLabel(e.target.value)}
+                  placeholder="عنوان دکمه زیرمنو..."
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs sm:col-span-5"
+                />
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={newSubBtnCallback}
+                  onChange={(e) => setNewSubBtnCallback(e.target.value)}
+                  placeholder="callback:sub"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs sm:col-span-3"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={newSubBtnRow}
+                  onChange={(e) => setNewSubBtnRow(Number(e.target.value) || 1)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums sm:col-span-2"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center justify-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 sm:col-span-2"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>افزودن</span>
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

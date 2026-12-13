@@ -1,20 +1,28 @@
-import { CheckCircle2, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
+import { CheckCircle2, Plus, Save, ShieldCheck, Shuffle, Trash2, Upload, X } from "lucide-react";
 import React, { useEffect, useState } from "react";
 import {
   CHANNEL_FONT_LABELS,
   DEFAULT_SAMPLE_CAPTION,
+  DOMESTIC_GUIDE_MAP,
   DOMESTIC_MESSENGERS,
   isValidTelegramChatId,
+  isValidWatermarkImageUrl,
+  MEDIA_POSITION_LABELS,
   MESSENGER_META,
   NAMED_RULE_META,
   QUEUE_MODE_LABELS,
+  SIGNATURE_POSITION_LABELS,
   WATERMARK_POSITION_LABELS,
   type ChannelConfig,
   type ChannelFontPreset,
+  type DomesticMessengerKey,
+  type MediaPosition,
   type MessengerKey,
   type NamedRuleKey,
   type QueueMode,
   type RemovalScope,
+  type SignaturePosition,
+  type WatermarkMode,
   type WatermarkPosition,
 } from "../../shared/studio";
 import { authedFetch } from "../firebase";
@@ -40,6 +48,8 @@ interface WorkspaceChannelsPanelProps {
   onChannelsChange: (next: StoredChannel[]) => void | Promise<boolean>;
   defaultSignature: string;
   botConfigured: boolean;
+  relaysConfigured: Record<DomesticMessengerKey, boolean>;
+  onGoToMessengerGuide: () => void;
   platformModules: Record<"rubika" | "bale" | "eitaa" | "soroush" | "igap" | "transfer_bots", boolean>;
 }
 
@@ -59,9 +69,57 @@ const WM_POSITIONS: WatermarkPosition[] = [
   "center",
   "bottom-right",
   "bottom-left",
+  "random",
 ];
 
 const FONT_PRESETS: ChannelFontPreset[] = ["default", "vazirmatn_bold", "vazirmatn_medium", "mono"];
+
+async function compressWatermarkImageFile(file: File): Promise<string> {
+  if (!file.type.startsWith("image/")) {
+    throw new Error("فقط فایل تصویری (ترجیحاً PNG شفاف) مجاز است.");
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error("حجم فایل انتخاب‌شده نباید بیشتر از ۸ مگابایت باشد.");
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("خواندن فایل تصویر ناموفق بود."));
+      el.src = objectUrl;
+    });
+
+    const maxSizes = [280, 210, 160, 120, 88];
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("مرورگر امکان پردازش تصویر را ندارد.");
+    }
+
+    for (const maxSide of maxSizes) {
+      const ratio = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+      const width = Math.max(1, Math.round((img.width || maxSide) * ratio));
+      const height = Math.max(1, Math.round((img.height || maxSide) * ratio));
+      canvas.width = width;
+      canvas.height = height;
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+
+      const pngUrl = canvas.toDataURL("image/png");
+      if (pngUrl.length <= 75_000) {
+        return pngUrl;
+      }
+      const webpUrl = canvas.toDataURL("image/webp", 0.82);
+      if (webpUrl.startsWith("data:image/webp;base64,") && webpUrl.length <= 75_000) {
+        return webpUrl;
+      }
+    }
+    throw new Error("حجم تصویر واترمارک پس از فشرده‌سازی هنوز بالاست؛ لطفاً PNG سبک‌تری انتخاب کنید.");
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
   botName,
@@ -76,6 +134,8 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
   onChannelsChange,
   defaultSignature,
   botConfigured,
+  relaysConfigured,
+  onGoToMessengerGuide,
   platformModules,
 }) => {
   const [newName, setNewName] = useState("");
@@ -91,6 +151,8 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [draft, setDraft] = useState<StoredChannel | null>(activeChannel);
   const [previewMessenger, setPreviewMessenger] = useState<MessengerKey>("telegram");
+  const [watermarkError, setWatermarkError] = useState<string | null>(null);
+  const [watermarkRandomSeed, setWatermarkRandomSeed] = useState(0);
 
   // Custom rule creator state
   const [newRuleLabel, setNewRuleLabel] = useState("");
@@ -101,6 +163,7 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
   useEffect(() => {
     setDraft(activeChannel);
     setSaveNotice(null);
+    setWatermarkError(null);
   }, [activeChannel]);
 
   const handleAddCustomRule = () => {
@@ -472,6 +535,28 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                 <span>غیرفعال‌سازی پیش‌نمایش لینک</span>
               </label>
             </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+              <span className="text-xs font-semibold text-slate-700">
+                چیدمان عکس / رسانه نسبت به متن:
+              </span>
+              <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                {(["top", "bottom"] as MediaPosition[]).map((pos) => (
+                  <button
+                    key={pos}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, mediaPosition: pos })}
+                    className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors ${
+                      (draft.mediaPosition || "top") === pos
+                        ? "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {MEDIA_POSITION_LABELS[pos]}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           {/* Cleanup rules */}
@@ -656,9 +741,9 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
 
           {/* Signature + Watermark */}
           <div className="grid grid-cols-1 gap-6 p-6 md:grid-cols-2">
-            <div>
-              <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-sm font-bold text-slate-900">امضای انتهای پیام</h3>
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900">امضای پیام</h3>
                 <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600">
                   <input
                     type="checkbox"
@@ -679,11 +764,32 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                 onChange={(e) => setDraft({ ...draft, signature: e.target.value })}
                 className="w-full rounded-lg border border-slate-300 p-3 text-sm disabled:bg-slate-50 disabled:text-slate-500"
               />
+              <div>
+                <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                  محل قرارگیری امضا در متن:
+                </span>
+                <div className="inline-flex w-full rounded-lg bg-slate-100 p-0.5">
+                  {(["start", "middle", "end"] as SignaturePosition[]).map((pos) => (
+                    <button
+                      key={pos}
+                      type="button"
+                      onClick={() => setDraft({ ...draft, signaturePosition: pos })}
+                      className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                        (draft.signaturePosition || "end") === pos
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {SIGNATURE_POSITION_LABELS[pos]}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-slate-900">واترمارک متنی</h3>
+                <h3 className="text-sm font-bold text-slate-900">واترمارک (متن یا تصویر PNG)</h3>
                 <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600">
                   <input
                     type="checkbox"
@@ -699,24 +805,182 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                   <span>فعال</span>
                 </label>
               </div>
-              <input
-                type="text"
-                maxLength={80}
-                value={draft.watermark.text}
-                onChange={(e) =>
-                  setDraft({ ...draft, watermark: { ...draft.watermark, text: e.target.value } })
-                }
-                placeholder="متن واترمارک"
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
+
+              {/* Watermark mode switch: text vs image/PNG */}
+              <div className="inline-flex w-full rounded-lg bg-slate-100 p-0.5">
+                {(
+                  [
+                    { id: "text", label: "واترمارک متنی" },
+                    { id: "image", label: "تصویر / لوگو (PNG)" },
+                  ] as Array<{ id: WatermarkMode; label: string }>
+                ).map((item) => {
+                  const activeMode = draft.watermark.mode === "image" ? "image" : "text";
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setWatermarkError(null);
+                        setDraft({
+                          ...draft,
+                          watermark: { ...draft.watermark, mode: item.id },
+                        });
+                      }}
+                      className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        activeMode === item.id
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {(draft.watermark.mode === "image" ? "image" : "text") === "text" ? (
+                <div className="space-y-1">
+                  <input
+                    type="text"
+                    maxLength={80}
+                    dir="ltr"
+                    value={draft.watermark.text}
+                    onChange={(e) =>
+                      setDraft({ ...draft, watermark: { ...draft.watermark, text: e.target.value } })
+                    }
+                    placeholder="@my_channel"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-left font-mono text-sm"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    متن‌های انگلیسی و شناسه‌هایی مانند <span className="font-mono" dir="ltr">@live_farsi</span> به‌صورت چپ‌چین (LTR) روی تصویر قرار می‌گیرند.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800">
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>آپلود فایل PNG یا تصویر</span>
+                      <input
+                        type="file"
+                        accept=".png,image/png,image/webp,image/jpeg"
+                        className="sr-only"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (!file) return;
+                          setWatermarkError(null);
+                          void compressWatermarkImageFile(file)
+                            .then((dataUrl) => {
+                              setDraft((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      watermark: {
+                                        ...prev.watermark,
+                                        enabled: true,
+                                        mode: "image",
+                                        imageDataUrl: dataUrl,
+                                      },
+                                    }
+                                  : prev
+                              );
+                            })
+                            .catch((err: unknown) => {
+                              setWatermarkError(
+                                err instanceof Error
+                                  ? err.message
+                                  : "بارگذاری فایل واترمارک ناموفق بود."
+                              );
+                            });
+                        }}
+                      />
+                    </label>
+                    {draft.watermark.imageDataUrl && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWatermarkError(null);
+                          setDraft({
+                            ...draft,
+                            watermark: { ...draft.watermark, imageDataUrl: "" },
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-600 hover:bg-red-50"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>حذف تصویر</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {draft.watermark.imageDataUrl ? (
+                    <div className="flex items-center gap-3 rounded-lg border border-slate-200 bg-white p-2">
+                      <div className="flex h-12 w-20 shrink-0 items-center justify-center rounded border border-dashed border-slate-200 bg-slate-100 p-1">
+                        <img
+                          src={draft.watermark.imageDataUrl}
+                          alt="پیش‌نمایش واترمارک"
+                          className="max-h-full max-w-full object-contain"
+                        />
+                      </div>
+                      <p className="text-[11px] leading-5 text-slate-600">
+                        لوگوی تصویری آماده است و روی پیش‌نمایش پست با شفافیت تنظیم‌شده نمایش داده
+                        می‌شود.
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] leading-5 text-slate-500">
+                      فایل PNG (ترجیحاً با پس‌زمینه شفاف) را انتخاب کنید؛ تصویر به‌صورت خودکار برای
+                      ذخیره‌سازی سریع بهینه می‌شود.
+                    </p>
+                  )}
+
+                  <input
+                    type="url"
+                    dir="ltr"
+                    maxLength={800}
+                    value={
+                      draft.watermark.imageDataUrl?.startsWith("https://")
+                        ? draft.watermark.imageDataUrl
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      if (!val || isValidWatermarkImageUrl(val)) {
+                        setWatermarkError(null);
+                      } else {
+                        setWatermarkError("لینک تصویر باید با https:// شروع شود.");
+                      }
+                      setDraft({
+                        ...draft,
+                        watermark: {
+                          ...draft.watermark,
+                          mode: "image",
+                          imageDataUrl: val,
+                        },
+                      });
+                    }}
+                    placeholder="یا نشانی مستقیم https://.../logo.png"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+
+                  {watermarkError && (
+                    <p className="text-xs font-semibold text-red-600">{watermarkError}</p>
+                  )}
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-1.5">
                 {WM_POSITIONS.map((pos) => (
                   <button
                     key={pos}
                     type="button"
-                    onClick={() =>
-                      setDraft({ ...draft, watermark: { ...draft.watermark, position: pos } })
-                    }
+                    onClick={() => {
+                      if (pos === "random") {
+                        setWatermarkRandomSeed((s) => s + 1);
+                      }
+                      setDraft({ ...draft, watermark: { ...draft.watermark, position: pos } });
+                    }}
                     className={`rounded-md border px-2.5 py-1 text-xs font-semibold ${
                       draft.watermark.position === pos
                         ? "border-sky-600 bg-sky-50 text-sky-800"
@@ -727,6 +991,19 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                   </button>
                 ))}
               </div>
+              {draft.watermark.position === "random" && (
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-sky-50 px-3 py-2 text-[11px] text-sky-800">
+                  <span>در حالت رندم، جایگاه واترمارک در هر انتشار به‌صورت تصادفی انتخاب می‌شود.</span>
+                  <button
+                    type="button"
+                    onClick={() => setWatermarkRandomSeed((s) => s + 1)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-white px-2 py-1 font-semibold text-sky-700 shadow-xs hover:bg-sky-100"
+                  >
+                    <Shuffle className="h-3 w-3" />
+                    <span>تغییر جایگاه</span>
+                  </button>
+                </div>
+              )}
               <label className="block pt-1 text-xs text-slate-600">
                 <div className="flex items-center justify-between">
                   <span>شفافیت واترمارک</span>
@@ -748,18 +1025,102 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                   className="mt-1 w-full accent-sky-600"
                 />
               </label>
+
+              <div className="space-y-1.5 pt-1 text-xs text-slate-600">
+                <div className="flex items-center justify-between">
+                  <span>اندازه / سایز واترمارک</span>
+                  <span className="font-mono tabular-nums text-slate-800">
+                    {draft.watermark.size ?? 100}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={50}
+                  max={200}
+                  step={5}
+                  value={draft.watermark.size ?? 100}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      watermark: { ...draft.watermark, size: Number(e.target.value) },
+                    })
+                  }
+                  className="w-full accent-sky-600"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { val: 75, label: "کوچک (۷۵٪)" },
+                    { val: 100, label: "متوسط (۱۰۰٪)" },
+                    { val: 140, label: "بزرگ (۱۴۰٪)" },
+                    { val: 180, label: "خیلی بزرگ (۱۸۰٪)" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.val}
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          watermark: { ...draft.watermark, size: preset.val },
+                        })
+                      }
+                      className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                        (draft.watermark.size ?? 100) === preset.val
+                          ? "border-sky-600 bg-sky-50 text-sky-800"
+                          : "border-slate-200 text-slate-600"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
 
           {/* Domestic relays for this channel */}
           <div className="p-6">
-            <h3 className="text-sm font-bold text-slate-900">مقصدهای پیام‌رسان‌های داخلی این کانال</h3>
-            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">مقصدهای پیام‌رسان‌های داخلی این کانال</h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  پس از ذخیره، این مقصدها هم هنگام ارسال از وب و هم هنگام ارسال از ربات تلگرام فعال هستند.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onGoToMessengerGuide}
+                className="whitespace-nowrap text-xs font-semibold text-sky-700 hover:underline"
+              >
+                مشاهده مراحل فعال‌سازی
+              </button>
+            </div>
+            <div className="mt-4 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               {DOMESTIC_MESSENGERS.filter((m) => platformModules[m]).map((key) => {
                 const rel = draft.relays[key];
+                const guide = DOMESTIC_GUIDE_MAP[key];
+                const ready = guide.mode === "direct_api" && relaysConfigured[key];
                 return (
                   <label key={key} className="block text-xs font-semibold text-slate-700">
-                    <span>{MESSENGER_META[key].nameFa}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span>
+                        {guide.emoji} {MESSENGER_META[key].nameFa}
+                      </span>
+                      <span
+                        className={`text-[11px] font-medium ${
+                          ready
+                            ? "text-emerald-700"
+                            : guide.mode === "direct_api"
+                              ? "text-amber-700"
+                              : "text-slate-500"
+                        }`}
+                      >
+                        {ready
+                          ? "آماده ارسال مستقیم"
+                          : guide.mode === "direct_api"
+                            ? `نیازمند ${guide.envName}`
+                            : "سرویس انتقال"}
+                      </span>
+                    </div>
                     <input
                       type="text"
                       dir="ltr"
@@ -775,8 +1136,8 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                           },
                         });
                       }}
-                      placeholder={`شناسه مقصد ${MESSENGER_META[key].nameFa} (خالی = غیرفعال)`}
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs font-normal"
+                      placeholder={guide.targetPlaceholder}
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs font-normal"
                     />
                   </label>
                 );
@@ -797,6 +1158,8 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
             onChangeMessenger={setPreviewMessenger}
             showPhotoToggle
             defaultShowPhoto
+            randomSeed={watermarkRandomSeed}
+            onRerollRandomWatermark={() => setWatermarkRandomSeed((s) => s + 1)}
           />
         </aside>
         </div>

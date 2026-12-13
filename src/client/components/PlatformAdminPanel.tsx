@@ -102,6 +102,7 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
 
   const [subTab, setSubTab] = useState<AdminSubTab>("settings");
   const [activeScreen, setActiveScreen] = useState<MenuScreenId>("main_panel");
+  const [activeSubmenuCallback, setActiveSubmenuCallback] = useState<string | null>(null);
   const [draftPlatform, setDraftPlatform] = useState<PlatformSettingsDoc>(platform);
   const [draftMeta, setDraftMeta] = useState<PlatformAdminMetaDoc>(adminMeta);
   const [users, setUsers] = useState<UserProfileDoc[]>([]);
@@ -887,9 +888,17 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
             <MenuStudio
               config={menuStudioAdapter}
               activeScreen={activeScreen}
-              onChangeScreen={setActiveScreen}
+              onChangeScreen={(screen) => {
+                setActiveScreen(screen);
+                setActiveSubmenuCallback(null);
+              }}
+              activeSubmenuCallback={activeSubmenuCallback}
+              onChangeSubmenuCallback={setActiveSubmenuCallback}
               onUpdateConfig={handleMenuStudioUpdate}
-              onResetDefaults={() => void handleResetMenus()}
+              onResetDefaults={() => {
+                setActiveSubmenuCallback(null);
+                void handleResetMenus();
+              }}
               onExportJson={() => {
                 const blob = new Blob([JSON.stringify({ platform, screens, forceSubChannels }, null, 2)], {
                   type: "application/json",
@@ -932,7 +941,12 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
               botUsername={platform.botUsername || DEFAULT_BOT_USERNAME}
               config={menuStudioAdapter}
               activeScreen={activeScreen}
-              onChangeScreen={setActiveScreen}
+              onChangeScreen={(screen) => {
+                setActiveScreen(screen);
+                setActiveSubmenuCallback(null);
+              }}
+              activeSubmenuCallback={activeSubmenuCallback}
+              onChangeSubmenuCallback={setActiveSubmenuCallback}
             />
           </aside>
         </div>

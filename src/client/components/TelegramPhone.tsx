@@ -1,4 +1,4 @@
-import { BellOff, Check, ExternalLink, Image as ImageIcon, Send } from "lucide-react";
+import { BellOff, Check, ExternalLink, Image as ImageIcon, Send, Shuffle } from "lucide-react";
 import React, { useMemo, useState } from "react";
 import sampleNewsCover from "../../assets/images/sample_news_cover_1796996450177.jpg";
 import {
@@ -6,13 +6,16 @@ import {
   formatCaption,
   groupButtonsByRow,
   MESSENGER_META,
+  resolveWatermarkPosition,
   safeTelegramUrl,
+  WATERMARK_POSITION_LABELS,
   type BotButtonItem,
   type ChannelConfig,
+  type FixedWatermarkPosition,
+  type MediaPosition,
   type MenuScreenId,
   type MessengerKey,
   type StudioConfig,
-  type WatermarkPosition,
 } from "../../shared/studio";
 import { SafeTelegramText } from "./SafeTelegramText";
 
@@ -24,6 +27,8 @@ interface TelegramPhoneProps {
   config?: StudioConfig;
   activeScreen?: MenuScreenId;
   onChangeScreen?: (next: MenuScreenId) => void;
+  activeSubmenuCallback?: string | null;
+  onChangeSubmenuCallback?: (cb: string | null) => void;
   // Post mode props
   channel?: ChannelConfig | null;
   defaultSignature?: string;
@@ -32,9 +37,14 @@ interface TelegramPhoneProps {
   onChangeMessenger?: (next: MessengerKey) => void;
   showPhotoToggle?: boolean;
   defaultShowPhoto?: boolean;
+  randomSeed?: number;
+  onRerollRandomWatermark?: () => void;
+  customMediaUrl?: string | null;
+  customMediaType?: "photo" | "video" | null;
+  mediaPositionOverride?: MediaPosition;
 }
 
-const WM_POSITION_CLASSES: Record<WatermarkPosition, string> = {
+const WM_POSITION_CLASSES: Record<FixedWatermarkPosition, string> = {
   "top-right": "top-3 right-3",
   "top-left": "top-3 left-3",
   center: "top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2",
@@ -58,6 +68,8 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
   config,
   activeScreen = "main_panel",
   onChangeScreen,
+  activeSubmenuCallback,
+  onChangeSubmenuCallback,
   channel,
   defaultSignature = "",
   rawText = "",
@@ -65,21 +77,48 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
   onChangeMessenger,
   showPhotoToggle = true,
   defaultShowPhoto = false,
+  randomSeed,
+  onRerollRandomWatermark,
+  customMediaUrl,
+  customMediaType,
+  mediaPositionOverride,
 }) => {
   const [toast, setToast] = useState<string | null>(null);
   const [workspaceInput, setWorkspaceInput] = useState("");
   const [includePhoto, setIncludePhoto] = useState(defaultShowPhoto);
+  const [internalRandomSeed, setInternalRandomSeed] = useState(0);
+  const [internalSubmenuCb, setInternalSubmenuCb] = useState<string | null>(null);
 
   const cleanUsername = (botUsername || DEFAULT_BOT_USERNAME).replace(/^@/, "");
   const screen = config?.screens[activeScreen];
+  const effectiveSubmenuCb =
+    activeSubmenuCallback !== undefined ? activeSubmenuCallback : internalSubmenuCb;
+  const activeSubmenu = useMemo(
+    () =>
+      (effectiveSubmenuCb &&
+        screen?.submenus?.find((s) => s.triggerCallback === effectiveSubmenuCb)) ||
+      null,
+    [screen, effectiveSubmenuCb]
+  );
+
+  const setSubmenu = (cb: string | null) => {
+    if (onChangeSubmenuCallback) {
+      onChangeSubmenuCallback(cb);
+    } else {
+      setInternalSubmenuCb(cb);
+    }
+  };
 
   const groupedButtons = useMemo(() => {
     if (!config || !screen) return [];
-    const visible = screen.buttons.filter(
+    const sourceButtons = activeSubmenu ? activeSubmenu.buttons : screen.buttons;
+    const visible = sourceButtons.filter(
       (b) => b.enabled && (!b.moduleGate || config.modules[b.moduleGate])
     );
     return groupButtonsByRow(visible);
-  }, [config, screen]);
+  }, [config, screen, activeSubmenu]);
+
+  const effectiveHasMedia = Boolean(customMediaUrl) || includePhoto;
 
   const formattedPost = useMemo(() => {
     if (mode !== "post" || !channel) return null;
@@ -88,9 +127,9 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
       channel,
       defaultChannelSignature: defaultSignature,
       messenger,
-      hasMedia: includePhoto,
+      hasMedia: effectiveHasMedia,
     });
-  }, [mode, channel, rawText, defaultSignature, messenger, includePhoto]);
+  }, [mode, channel, rawText, defaultSignature, messenger, effectiveHasMedia]);
 
   const handleButtonClick = (btn: BotButtonItem) => {
     setToast(null);
@@ -104,7 +143,14 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
         return;
       }
       setToast("عضویت تأیید شد — انتقال به مرحله نام‌گذاری فضای کاری");
+      setSubmenu(null);
       onChangeScreen?.("workspace_naming");
+      return;
+    }
+
+    if (btn.callback === "submenu:back") {
+      setSubmenu(null);
+      setToast(`بازگشت به «${screen?.title || "صفحه قبل"}»`);
       return;
     }
 
@@ -120,7 +166,15 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
       return;
     }
 
+    const matchingSub = screen?.submenus?.find((s) => s.triggerCallback === btn.callback);
+    if (matchingSub) {
+      setSubmenu(matchingSub.triggerCallback);
+      setToast(`باز شدن زیرمنو: «${matchingSub.title}»`);
+      return;
+    }
+
     if (btn.targetScreen && onChangeScreen) {
+      setSubmenu(null);
       onChangeScreen(btn.targetScreen);
       setToast(`انتقال به «${config.screens[btn.targetScreen].title}»`);
       return;
@@ -135,11 +189,22 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
     if (!val) return;
     setToast(`فضای کاری «${val}» ثبت شد — انتقال به منوی پیش از اشتراک`);
     setWorkspaceInput("");
+    setSubmenu(null);
     onChangeScreen?.("pre_sub");
   };
 
   const watermarkOpacity = Math.max(20, Math.min(100, channel?.watermark.opacity ?? 75)) / 100;
+  const wmScale = Math.max(50, Math.min(200, channel?.watermark.size ?? 100)) / 100;
+  const effectiveSeed = randomSeed ?? internalRandomSeed;
+  const resolvedWmPos: FixedWatermarkPosition = channel
+    ? resolveWatermarkPosition(channel.watermark.position, effectiveSeed)
+    : "bottom-left";
+  const wmMode = channel?.watermark.mode === "image" ? "image" : "text";
+  const wmImageUrl = channel?.watermark.imageDataUrl?.trim() || "";
+  const hasImageWatermark = wmMode === "image" && Boolean(wmImageUrl);
+  const hasTextWatermark = wmMode === "text" && Boolean(channel?.watermark.text.trim());
   const fontClass = FONT_PRESET_CLASSES[channel?.fontPreset || "default"];
+  const resolvedMediaPos: MediaPosition = mediaPositionOverride ?? channel?.mediaPosition ?? "top";
 
   return (
     <div className="overflow-hidden rounded-2xl border border-slate-300 bg-[#DCE8F2]">
@@ -204,7 +269,22 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
 
             <div className="max-w-[95%] space-y-1.5">
               <div className="rounded-xl rounded-tl-sm bg-white p-3.5 text-slate-900 shadow-xs">
-                <SafeTelegramText text={screen.message} parseMode="HTML" />
+                {activeSubmenu && (
+                  <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-slate-100 pb-1 text-[11px] text-sky-700">
+                    <span className="truncate font-semibold">زیرمنو: {activeSubmenu.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => setSubmenu(null)}
+                      className="shrink-0 font-semibold hover:underline"
+                    >
+                      بازگشت
+                    </button>
+                  </div>
+                )}
+                <SafeTelegramText
+                  text={activeSubmenu ? activeSubmenu.message : screen.message}
+                  parseMode="HTML"
+                />
                 <div className="mt-1.5 text-left font-mono text-[10px] text-slate-400" dir="ltr">
                   12:00
                 </div>
@@ -267,32 +347,63 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
           </>
         )}
 
-        {mode === "post" && channel && formattedPost && (
-          <div className="max-w-[96%] overflow-hidden rounded-xl bg-white shadow-xs">
-            {includePhoto && (
-              <div className="relative aspect-[16/10] w-full overflow-hidden bg-slate-900">
+        {mode === "post" && channel && formattedPost && (() => {
+          const mediaSrc = customMediaUrl || sampleNewsCover;
+          const isVideoMedia = Boolean(customMediaUrl && customMediaType === "video");
+          const mediaBlock = effectiveHasMedia ? (
+            <div className="relative aspect-[16/10] w-full overflow-hidden bg-slate-900">
+              {isVideoMedia ? (
+                <video
+                  src={mediaSrc}
+                  controls
+                  className="h-full w-full object-cover"
+                />
+              ) : (
                 <img
-                  src={sampleNewsCover}
+                  src={mediaSrc}
                   alt="پیش‌نمایش تصویر با واترمارک کانال"
                   referrerPolicy="no-referrer"
                   className="h-full w-full object-cover"
                 />
-                {channel.watermark.enabled && channel.watermark.text.trim() && (
-                  <span
-                    className={`pointer-events-none absolute rounded bg-slate-950/60 px-2.5 py-1 text-xs font-bold text-white ${WM_POSITION_CLASSES[channel.watermark.position]}`}
-                    style={{ opacity: watermarkOpacity }}
-                  >
-                    {channel.watermark.text}
-                  </span>
-                )}
-              </div>
-            )}
+              )}
+              {!isVideoMedia && channel.watermark.enabled && hasImageWatermark && (
+                <img
+                  src={wmImageUrl}
+                  alt="واترمارک تصویری کانال"
+                  className={`pointer-events-none absolute object-contain drop-shadow-sm transition-all ${WM_POSITION_CLASSES[resolvedWmPos]}`}
+                  style={{
+                    opacity: watermarkOpacity,
+                    height: `${Math.round(44 * wmScale)}px`,
+                    maxWidth: `${Math.min(82, Math.round(36 * wmScale))}%`,
+                  }}
+                />
+              )}
+              {!isVideoMedia && channel.watermark.enabled && hasTextWatermark && (
+                <span
+                  dir="ltr"
+                  className={`pointer-events-none absolute rounded bg-slate-950/60 text-left font-bold text-white transition-all ${WM_POSITION_CLASSES[resolvedWmPos]}`}
+                  style={{
+                    opacity: watermarkOpacity,
+                    fontSize: `${Math.round(12 * wmScale)}px`,
+                    lineHeight: 1.3,
+                    padding: `${Math.max(2, Math.round(4 * wmScale))}px ${Math.max(6, Math.round(10 * wmScale))}px`,
+                  }}
+                >
+                  {channel.watermark.text}
+                </span>
+              )}
+            </div>
+          ) : null;
+
+          const textBlock = (
             <div className={`p-3.5 text-slate-900 ${fontClass}`}>
               {formattedPost.output.trim() ? (
                 <SafeTelegramText text={formattedPost.output} parseMode={formattedPost.parseMode} />
               ) : (
                 <p className="text-xs text-slate-400">
-                  متن پیام را بنویسید تا خروجی پاکسازی‌شده و امضای کانال اینجا زنده نمایش داده شود.
+                  {effectiveHasMedia
+                    ? "رسانه آماده ارسال بدون کپشن متنی است."
+                    : "متن پیام را بنویسید تا خروجی پاکسازی‌شده و امضای کانال اینجا زنده نمایش داده شود."}
                 </p>
               )}
               <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
@@ -305,8 +416,24 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
                 </span>
               </div>
             </div>
-          </div>
-        )}
+          );
+
+          return (
+            <div className="max-w-[96%] overflow-hidden rounded-xl bg-white shadow-xs">
+              {resolvedMediaPos === "bottom" ? (
+                <>
+                  {textBlock}
+                  {mediaBlock}
+                </>
+              ) : (
+                <>
+                  {mediaBlock}
+                  {textBlock}
+                </>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Bottom bar */}
@@ -339,11 +466,31 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
                 ? `قواعد اعمال‌شده: ${formattedPost.appliedRules.join("، ")}`
                 : "پیش‌نمایش زنده خروجی پیام"}
           </span>
+          {mode === "post" &&
+            effectiveHasMedia &&
+            channel?.watermark.enabled &&
+            channel.watermark.position === "random" && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (onRerollRandomWatermark) {
+                    onRerollRandomWatermark();
+                  } else {
+                    setInternalRandomSeed((s) => s + 1);
+                  }
+                }}
+                className="inline-flex items-center gap-1 font-semibold text-sky-700 hover:underline"
+              >
+                <Shuffle className="h-3 w-3" />
+                <span>رندم: {WATERMARK_POSITION_LABELS[resolvedWmPos]}</span>
+              </button>
+            )}
           {mode === "menu" && (
             <button
               type="button"
               onClick={() => {
                 setToast(null);
+                setSubmenu(null);
                 onChangeScreen?.("force_sub");
               }}
               className="font-mono text-[11px] font-semibold text-sky-700 hover:underline"

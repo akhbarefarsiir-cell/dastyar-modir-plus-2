@@ -15,6 +15,7 @@ import {
   type Timestamp,
 } from "firebase/firestore";
 import {
+  applyDefaultButtonIcons,
   createDefaultStudioConfig,
   SCREEN_ORDER,
   type ChannelConfig,
@@ -375,6 +376,11 @@ export function mapDocToChannel(id: string, d: Record<string, unknown>): Channel
     queueMode: (d.queueMode as QueueMode) || "IMMEDIATE",
     useDefaultSignature: Boolean(d.useDefaultSignature ?? true),
     signature: String(d.signature ?? ""),
+    signaturePosition:
+      d.signaturePosition === "start" || d.signaturePosition === "middle"
+        ? d.signaturePosition
+        : "end",
+    mediaPosition: d.mediaPosition === "bottom" ? "bottom" : "top",
     verifiedTitle: String(d.verifiedTitle ?? ""),
     cleanup: {
       generalBundle: Boolean(d.generalCleanup ?? true),
@@ -390,9 +396,20 @@ export function mapDocToChannel(id: string, d: Record<string, unknown>): Channel
     },
     watermark: {
       enabled: Boolean(d.watermarkEnabled ?? false),
+      mode: d.watermarkMode === "image" ? "image" : "text",
       text: String(d.watermarkText ?? ""),
-      position: (d.watermarkPosition as WatermarkPosition) || "bottom-left",
+      imageDataUrl: typeof d.watermarkImageUrl === "string" ? d.watermarkImageUrl : "",
+      position:
+        d.watermarkPosition === "bottom-right" ||
+        d.watermarkPosition === "bottom-left" ||
+        d.watermarkPosition === "top-right" ||
+        d.watermarkPosition === "top-left" ||
+        d.watermarkPosition === "center" ||
+        d.watermarkPosition === "random"
+          ? d.watermarkPosition
+          : "bottom-left",
       opacity: Math.max(20, Math.min(100, Number(d.watermarkOpacity ?? 75))),
+      size: Math.max(50, Math.min(200, Number(d.watermarkSize ?? 100))),
     },
     fontPreset,
     silentMode: Boolean(d.silentMode ?? false),
@@ -439,6 +456,8 @@ export async function createWorkspaceChannel(
     queueMode: "IMMEDIATE" as QueueMode,
     useDefaultSignature: true,
     signature: "",
+    signaturePosition: "end" as const,
+    mediaPosition: "top" as const,
     verifiedTitle: cleanVerified,
     generalCleanup: true,
     removeTelegramIds: "line" as RuleScopeValue,
@@ -449,9 +468,12 @@ export async function createWorkspaceChannel(
     removeExternalHyperlinks: "match" as RuleScopeValue,
     customRules: [] as CustomCleanupRule[],
     watermarkEnabled: true,
+    watermarkMode: "text" as const,
     watermarkText: cleanChatId.slice(0, 80),
+    watermarkImageUrl: "",
     watermarkPosition: "bottom-left" as WatermarkPosition,
     watermarkOpacity: 75,
+    watermarkSize: 100,
     fontPreset: "default" as ChannelFontPreset,
     silentMode: false,
     disableWebPagePreview: false,
@@ -480,6 +502,8 @@ export async function saveWorkspaceChannel(
       queueMode: channel.queueMode,
       useDefaultSignature: channel.useDefaultSignature,
       signature: channel.signature.slice(0, 600),
+      signaturePosition: channel.signaturePosition || "end",
+      mediaPosition: channel.mediaPosition || "top",
       verifiedTitle: (channel.verifiedTitle || "").slice(0, 140),
       generalCleanup: channel.cleanup.generalBundle,
       removeTelegramIds: ruleToScope(channel.cleanup.rules.telegramIds),
@@ -497,9 +521,16 @@ export async function saveWorkspaceChannel(
         enabled: Boolean(r.enabled),
       })),
       watermarkEnabled: channel.watermark.enabled,
+      watermarkMode: channel.watermark.mode === "image" ? "image" : "text",
       watermarkText: channel.watermark.text.slice(0, 80),
+      watermarkImageUrl:
+        typeof channel.watermark.imageDataUrl === "string" &&
+        channel.watermark.imageDataUrl.trim().length <= 80_000
+          ? channel.watermark.imageDataUrl.trim()
+          : "",
       watermarkPosition: channel.watermark.position,
       watermarkOpacity: Math.max(20, Math.min(100, Math.round(channel.watermark.opacity))),
+      watermarkSize: Math.max(50, Math.min(200, Math.round(channel.watermark.size ?? 100))),
       fontPreset: channel.fontPreset || "default",
       silentMode: Boolean(channel.silentMode),
       disableWebPagePreview: Boolean(channel.disableWebPagePreview),
@@ -619,19 +650,21 @@ export async function loadPublicPlatformBundle(): Promise<{
       ? ({ ...fallback, ...(cfgSnap.data() as Partial<PlatformSettingsDoc>) } as PlatformSettingsDoc)
       : fallback;
 
-    const screens = { ...defaults.screens };
+    const rawScreens = { ...defaults.screens };
     for (const d of screensSnap.docs) {
       const id = d.id as MenuScreenId;
       if (SCREEN_ORDER.includes(id)) {
         const data = d.data();
-        screens[id] = {
+        rawScreens[id] = {
           id,
-          title: String(data.title || screens[id].title),
-          message: String(data.message || screens[id].message),
-          buttons: Array.isArray(data.buttons) ? data.buttons : screens[id].buttons,
+          title: String(data.title || rawScreens[id].title),
+          message: String(data.message || rawScreens[id].message),
+          buttons: Array.isArray(data.buttons) ? data.buttons : rawScreens[id].buttons,
+          submenus: Array.isArray(data.submenus) ? data.submenus : rawScreens[id].submenus,
         };
       }
     }
+    const screens = applyDefaultButtonIcons(rawScreens);
 
     const forceSubChannels: ForceSubChannel[] = fsubSnap.empty
       ? defaults.forceSubChannels
@@ -739,6 +772,7 @@ export async function savePlatformScreen(screen: MenuScreenConfig): Promise<void
       title: screen.title.trim().slice(0, 80),
       message: screen.message.trim().slice(0, 2000) || " ",
       buttons: screen.buttons.slice(0, 20),
+      submenus: (screen.submenus ?? []).slice(0, 20),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

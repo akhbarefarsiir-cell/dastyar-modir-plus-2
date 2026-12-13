@@ -10,6 +10,7 @@ import {
   formatCaption,
   isValidTelegramChatId,
   safeExternalUrl,
+  type MediaPosition,
   type MessengerKey,
   type StudioConfig,
 } from "../shared/studio.js";
@@ -19,17 +20,22 @@ import {
   getPollingStatus,
   getRuntimeConfig,
   getRuntimeEvents,
+  getRuntimeReportSummary,
   getWebhookSecretInfo,
   getWebhookUrlInfo,
   isAuthProtectedPreviewUrl,
+  recordRuntimePublication,
   resetRuntimeConfig,
   resolveWebhookEndpointUrl,
   resolveWebhookSecret,
+  sendTelegramMediaPost,
   setRuntimeConfig,
   startTelegramPolling,
   stopTelegramPolling,
   syncTelegramBotCommands,
   type OutboundInlineButton,
+  type ReportRangeKey,
+  type RuntimeRelayOutcome,
 } from "../telegramRuntime.js";
 
 export const studioRouter = Router();
@@ -113,6 +119,7 @@ studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
     isPreviewUrl: isAuthProtectedPreviewUrl(webhookUrlInfo.url),
     webhookSecretConfigured: webhookSecretInfo.source !== "none",
     webhookSecretSource: webhookSecretInfo.source,
+    channelsCount: getRuntimeConfig().channels.length,
     polling: getPollingStatus(),
     relaysConfigured: {
       rubika: settings.rubikaBotToken.trim().length > 0,
@@ -314,27 +321,81 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
   }
 
   const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
-  if (!text || text.length > 4096) {
+  const rawMediaType = req.body?.mediaType;
+  const mediaType =
+    rawMediaType === "photo" || rawMediaType === "video" ? rawMediaType : undefined;
+  const mediaData = typeof req.body?.mediaData === "string" ? req.body.mediaData.trim() : "";
+  const mediaPosition: MediaPosition = req.body?.mediaPosition === "bottom" ? "bottom" : "top";
+  const hasMedia = Boolean(mediaType && mediaData);
+
+  if (hasMedia) {
+    const validDataUrl = /^data:(image\/(png|jpeg|jpg|webp|gif)|video\/(mp4|quicktime));base64,[A-Za-z0-9+/=]+$/i.test(
+      mediaData
+    );
+    const validHttpsUrl = safeExternalUrl(mediaData) !== null;
+    if (!validDataUrl && !validHttpsUrl) {
+      res.status(422).json({
+        ok: false,
+        error: "فرمت فایل یا نشانی رسانه معتبر نیست (فرمت‌های مجاز: JPG, PNG, WebP, GIF, MP4).",
+      });
+      return;
+    }
+    if (text.length > 4096) {
+      res.status(422).json({ ok: false, error: "متن پیام نمی‌تواند بیش از ۴۰۹۶ کاراکتر باشد." });
+      return;
+    }
+  } else if (!text || text.length > 4096) {
     res.status(422).json({ ok: false, error: "متن پیام باید بین ۱ تا ۴۰۹۶ کاراکتر باشد." });
     return;
   }
 
-  const parseMode = req.body?.parseMode === "plain" ? undefined : "HTML";
+  const parseMode = req.body?.parseMode === "plain" ? "plain" : "HTML";
   const inlineKeyboard = sanitizeInlineKeyboard(req.body?.inlineKeyboard);
 
-  const result = await callTelegramApi<{
-    message_id: number;
-    chat?: { title?: string; username?: string };
-  }>("sendMessage", {
-    chat_id: chatId,
-    text,
-    parse_mode: parseMode,
-    disable_notification: Boolean(req.body?.disableNotification),
-    disable_web_page_preview: Boolean(req.body?.disableWebPagePreview),
-    reply_markup: inlineKeyboard ? { inline_keyboard: inlineKeyboard } : undefined,
-  });
+  const result = hasMedia
+    ? await sendTelegramMediaPost({
+        chatId,
+        mediaType: mediaType!,
+        mediaSource: mediaData,
+        caption: text,
+        parseMode,
+        mediaPosition,
+        disableNotification: Boolean(req.body?.disableNotification),
+        disableWebPagePreview: Boolean(req.body?.disableWebPagePreview),
+        inlineKeyboard,
+      })
+    : await callTelegramApi<{
+        message_id: number;
+        chat?: { title?: string; username?: string };
+      }>("sendMessage", {
+        chat_id: chatId,
+        text,
+        parse_mode: parseMode === "plain" ? undefined : "HTML",
+        disable_notification: Boolean(req.body?.disableNotification),
+        disable_web_page_preview: Boolean(req.body?.disableWebPagePreview),
+        reply_markup: inlineKeyboard ? { inline_keyboard: inlineKeyboard } : undefined,
+      });
+
+  const previewSummary = (
+    text ||
+    (typeof req.body?.rawText === "string" ? req.body.rawText : "") ||
+    (mediaType === "video" ? "[ویدیو]" : "[تصویر]")
+  )
+    .replace(/\s+/g, " ")
+    .slice(0, 140);
 
   if (!result.ok || !result.result) {
+    recordRuntimePublication({
+      source: "web",
+      channelId: typeof req.body?.channelId === "string" ? req.body.channelId : chatId,
+      channelName: chatId,
+      chatId,
+      status: "FAILED",
+      messageId: 0,
+      preview: previewSummary,
+      errorMessage: result.description || "ارسال پیام به تلگرام ناموفق بود.",
+      relays: [],
+    });
     res.status(502).json({
       ok: false,
       error: result.description || "ارسال پیام به تلگرام ناموفق بود.",
@@ -342,24 +403,40 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
     return;
   }
 
-  let relayResults: Array<{ messenger: string; ok: boolean; detail: string }> = [];
-  if (typeof req.body?.channelId === "string" && typeof req.body?.rawText === "string") {
-    const runtime = getRuntimeConfig();
-    const ch = runtime.channels.find((c) => c.id === req.body.channelId);
-    if (ch) {
-      relayResults = await dispatchDomesticRelays({
-        rawText: req.body.rawText.slice(0, 4096),
-        hasMedia: false,
-        channel: ch,
-        defaultSignature: runtime.defaultChannelSignature,
-      });
-    }
+  let relayResults: RuntimeRelayOutcome[] = [];
+  const runtime = getRuntimeConfig();
+  const matchedChannel =
+    typeof req.body?.channelId === "string"
+      ? runtime.channels.find((c) => c.id === req.body.channelId)
+      : undefined;
+  const rawForRelay =
+    typeof req.body?.rawText === "string" ? req.body.rawText.trim() : text;
+  if (matchedChannel && rawForRelay) {
+    relayResults = await dispatchDomesticRelays({
+      rawText: rawForRelay.slice(0, 4096),
+      hasMedia,
+      channel: matchedChannel,
+      defaultSignature: runtime.defaultChannelSignature,
+    });
   }
+
+  const chatLabel = result.result.chat?.title || result.result.chat?.username || matchedChannel?.name || chatId;
+  recordRuntimePublication({
+    source: "web",
+    channelId: matchedChannel?.id || (typeof req.body?.channelId === "string" ? req.body.channelId : chatId),
+    channelName: chatLabel,
+    chatId,
+    status: "PUBLISHED",
+    messageId: result.result.message_id,
+    preview: previewSummary,
+    errorMessage: "",
+    relays: relayResults,
+  });
 
   res.json({
     ok: true,
     messageId: result.result.message_id,
-    chatLabel: result.result.chat?.title || result.result.chat?.username || chatId,
+    chatLabel,
     sentAt: new Date().toISOString(),
     relays: relayResults,
   });
@@ -446,6 +523,13 @@ studioRouter.post("/bot-runtime/reset", requireFirebaseAdmin, (_req: FirebaseAut
 
 studioRouter.get("/bot-runtime/events", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {
   res.json({ ok: true, events: getRuntimeEvents() });
+});
+
+studioRouter.get("/bot-runtime/reports", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
+  const raw = typeof req.query.range === "string" ? req.query.range : "7d";
+  const range: ReportRangeKey =
+    raw === "today" || raw === "7d" || raw === "30d" || raw === "all" ? raw : "7d";
+  res.json({ ok: true, summary: getRuntimeReportSummary(range) });
 });
 
 studioRouter.post("/preview/format", (req: Request, res: Response) => {

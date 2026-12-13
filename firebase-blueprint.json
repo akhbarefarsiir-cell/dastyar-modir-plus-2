@@ -192,16 +192,35 @@
         "watermarkEnabled": {
           "type": "boolean"
         },
+        "watermarkMode": {
+          "type": "string",
+          "enum": ["text", "image"]
+        },
         "watermarkText": {
           "type": "string",
           "maxLength": 80
         },
+        "watermarkImageUrl": {
+          "type": "string",
+          "maxLength": 80000
+        },
         "watermarkPosition": {
           "type": "string",
-          "enum": ["bottom-right", "bottom-left", "top-right", "top-left", "center"]
+          "enum": ["bottom-right", "bottom-left", "top-right", "top-left", "center", "random"]
         },
         "watermarkOpacity": {
           "type": "number"
+        },
+        "watermarkSize": {
+          "type": "number"
+        },
+        "signaturePosition": {
+          "type": "string",
+          "enum": ["start", "middle", "end"]
+        },
+        "mediaPosition": {
+          "type": "string",
+          "enum": ["top", "bottom"]
         },
         "customRules": {
           "type": "array"
@@ -425,6 +444,9 @@
           "maxLength": 2000
         },
         "buttons": {
+          "type": "array"
+        },
+        "submenus": {
           "type": "array"
         },
         "updatedAt": {

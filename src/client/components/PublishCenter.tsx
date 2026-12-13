@@ -1,12 +1,18 @@
-import { ExternalLink, FileText, Pencil, Send, Trash2, X } from "lucide-react";
-import React, { useEffect, useMemo, useState } from "react";
+import { ExternalLink, FileText, ImagePlus, Pencil, Send, Trash2, Video, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   formatCaption,
   MESSENGER_META,
   QUEUE_MODE_LABELS,
+  resolveWatermarkPosition,
+  safeExternalUrl,
+  SIGNATURE_POSITION_LABELS,
   type ChannelConfig,
+  type FixedWatermarkPosition,
+  type MediaPosition,
   type MenuScreenId,
   type MessengerKey,
+  type SignaturePosition,
   type StudioConfig,
 } from "../../shared/studio";
 import { authedFetch } from "../firebase";
@@ -16,6 +22,117 @@ import {
   type PublishedPostDoc,
 } from "../firestoreService";
 import { TelegramPhone } from "./TelegramPhone";
+
+const MAX_UPLOAD_BYTES = 14 * 1024 * 1024;
+
+function loadImageElement(src: string, crossOrigin?: boolean): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    if (crossOrigin) img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("image load failed"));
+    img.src = src;
+  });
+}
+
+function getCanvasCoords(
+  pos: FixedWatermarkPosition,
+  canvasW: number,
+  canvasH: number,
+  boxW: number,
+  boxH: number,
+  pad: number
+): { x: number; y: number } {
+  switch (pos) {
+    case "top-left":
+      return { x: pad, y: pad };
+    case "top-right":
+      return { x: canvasW - boxW - pad, y: pad };
+    case "center":
+      return { x: (canvasW - boxW) / 2, y: (canvasH - boxH) / 2 };
+    case "bottom-left":
+      return { x: pad, y: canvasH - boxH - pad };
+    case "bottom-right":
+    default:
+      return { x: canvasW - boxW - pad, y: canvasH - boxH - pad };
+  }
+}
+
+async function applyWatermarkToImageDataUrl(
+  baseDataUrl: string,
+  channel: ChannelConfig,
+  seed: number
+): Promise<string> {
+  const wm = channel.watermark;
+  if (!wm.enabled) return baseDataUrl;
+  const hasImageWm = wm.mode === "image" && Boolean(wm.imageDataUrl?.trim());
+  const hasTextWm = wm.mode !== "image" && Boolean(wm.text.trim());
+  if (!hasImageWm && !hasTextWm) return baseDataUrl;
+
+  try {
+    const baseImg = await loadImageElement(baseDataUrl);
+    const width = baseImg.naturalWidth || baseImg.width;
+    const height = baseImg.naturalHeight || baseImg.height;
+    if (!width || !height) return baseDataUrl;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return baseDataUrl;
+
+    ctx.drawImage(baseImg, 0, 0, width, height);
+
+    const pos = resolveWatermarkPosition(wm.position, seed);
+    const opacity = Math.max(0.2, Math.min(1, (wm.opacity ?? 75) / 100));
+    const scale = Math.max(0.5, Math.min(2, (wm.size ?? 100) / 100));
+    const pad = Math.max(14, Math.round(Math.min(width, height) * 0.032));
+
+    ctx.save();
+    ctx.globalAlpha = opacity;
+
+    if (hasImageWm && wm.imageDataUrl) {
+      const logo = await loadImageElement(
+        wm.imageDataUrl,
+        wm.imageDataUrl.startsWith("http")
+      );
+      const targetHeight = Math.max(24, Math.round(height * 0.14 * scale));
+      const ratio = logo.naturalWidth && logo.naturalHeight ? logo.naturalWidth / logo.naturalHeight : 1;
+      const drawH = Math.min(targetHeight, height - pad * 2);
+      const drawW = Math.min(Math.round(drawH * ratio), width * 0.72);
+      const finalH = ratio > 0 ? Math.round(drawW / ratio) : drawH;
+      const { x, y } = getCanvasCoords(pos, width, height, drawW, finalH, pad);
+      ctx.drawImage(logo, x, y, drawW, finalH);
+    } else if (hasTextWm) {
+      const fontSize = Math.max(14, Math.round(Math.min(width, height) * 0.042 * scale));
+      ctx.font = `700 ${fontSize}px sans-serif`;
+      ctx.textBaseline = "top";
+      ctx.direction = "ltr";
+      ctx.textAlign = "left";
+      const text = wm.text.trim();
+      const metrics = ctx.measureText(text);
+      const padX = Math.max(10, Math.round(fontSize * 0.65));
+      const padY = Math.max(6, Math.round(fontSize * 0.35));
+      const boxW = Math.ceil(metrics.width + padX * 2);
+      const boxH = Math.ceil(fontSize * 1.25 + padY * 2);
+      const { x, y } = getCanvasCoords(pos, width, height, boxW, boxH, pad);
+
+      ctx.fillStyle = "rgba(15, 23, 42, 0.68)";
+      const radius = Math.min(10, Math.round(boxH * 0.24));
+      ctx.beginPath();
+      ctx.roundRect(x, y, boxW, boxH, radius);
+      ctx.fill();
+
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(text, x + padX, y + padY);
+    }
+
+    ctx.restore();
+    return canvas.toDataURL("image/jpeg", 0.92);
+  } catch {
+    return baseDataUrl;
+  }
+}
 
 interface PublishCenterProps {
   botName: string;
@@ -59,57 +176,149 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   onGoToChannels,
   onGoToBotSetup,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [rawText, setRawText] = useState("");
   const [previewScreen, setPreviewScreen] = useState<MenuScreenId>("main_panel");
   const [previewMessenger, setPreviewMessenger] = useState<MessengerKey>("telegram");
   const [disablePreview, setDisablePreview] = useState(Boolean(activeChannel?.disableWebPagePreview));
   const [silentMode, setSilentMode] = useState(Boolean(activeChannel?.silentMode));
+  const [mediaPosition, setMediaPosition] = useState<MediaPosition>(
+    activeChannel?.mediaPosition || "top"
+  );
+  const [signaturePosition, setSignaturePosition] = useState<SignaturePosition>(
+    activeChannel?.signaturePosition || "end"
+  );
+  const [mediaType, setMediaType] = useState<"photo" | "video" | null>(null);
+  const [mediaData, setMediaData] = useState<string>("");
+  const [mediaName, setMediaName] = useState<string>("");
+  const [mediaUrlInput, setMediaUrlInput] = useState<string>("");
+  const [burnWatermarkOnUpload, setBurnWatermarkOnUpload] = useState(true);
+  const [randomWatermarkSeed, setRandomWatermarkSeed] = useState(0);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     setDisablePreview(Boolean(activeChannel?.disableWebPagePreview));
     setSilentMode(Boolean(activeChannel?.silentMode));
-  }, [activeChannel?.id, activeChannel?.disableWebPagePreview, activeChannel?.silentMode]);
+    setMediaPosition(activeChannel?.mediaPosition || "top");
+    setSignaturePosition(activeChannel?.signaturePosition || "end");
+  }, [
+    activeChannel?.id,
+    activeChannel?.disableWebPagePreview,
+    activeChannel?.silentMode,
+    activeChannel?.mediaPosition,
+    activeChannel?.signaturePosition,
+  ]);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [filterStatus, setFilterStatus] = useState<"ALL" | PublishedPostDoc["status"]>("ALL");
   const [editingPost, setEditingPost] = useState<PublishedPostDoc | null>(null);
   const [editText, setEditText] = useState("");
 
-  const formatted = useMemo(() => {
+  const effectiveChannel = useMemo(() => {
     if (!activeChannel) return null;
+    return {
+      ...activeChannel,
+      silentMode,
+      disableWebPagePreview: disablePreview,
+      mediaPosition,
+      signaturePosition,
+    };
+  }, [activeChannel, silentMode, disablePreview, mediaPosition, signaturePosition]);
+
+  const effectiveMediaUrl = useMemo(() => {
+    if (mediaData) return mediaData;
+    const cleanUrl = safeExternalUrl(mediaUrlInput);
+    return cleanUrl || "";
+  }, [mediaData, mediaUrlInput]);
+
+  const effectiveMediaType: "photo" | "video" | null = useMemo(() => {
+    if (mediaType && mediaData) return mediaType;
+    if (effectiveMediaUrl) {
+      return /\.(mp4|mov|webm)(\?|$)/i.test(effectiveMediaUrl) ? "video" : "photo";
+    }
+    return null;
+  }, [mediaType, mediaData, effectiveMediaUrl]);
+
+  const hasAttachedMedia = Boolean(effectiveMediaUrl && effectiveMediaType);
+
+  const formatted = useMemo(() => {
+    if (!effectiveChannel) return null;
     return formatCaption({
       rawText,
-      channel: activeChannel,
+      channel: effectiveChannel,
       defaultChannelSignature: defaultSignature,
       messenger: previewMessenger,
-      hasMedia: false,
+      hasMedia: hasAttachedMedia,
     });
-  }, [rawText, activeChannel, defaultSignature, previewMessenger]);
+  }, [rawText, effectiveChannel, defaultSignature, previewMessenger, hasAttachedMedia]);
 
   const telegramFormatted = useMemo(() => {
-    if (!activeChannel) return null;
+    if (!effectiveChannel) return null;
     return formatCaption({
       rawText,
-      channel: activeChannel,
+      channel: effectiveChannel,
       defaultChannelSignature: defaultSignature,
       messenger: "telegram",
-      hasMedia: false,
+      hasMedia: hasAttachedMedia,
     });
-  }, [rawText, activeChannel, defaultSignature]);
+  }, [rawText, effectiveChannel, defaultSignature, hasAttachedMedia]);
 
   const filteredPosts = useMemo(
     () => (filterStatus === "ALL" ? posts : posts.filter((p) => p.status === filterStatus)),
     [posts, filterStatus]
   );
 
-  const handlePublish = async (asDraft: boolean) => {
-    if (!activeChannel || !telegramFormatted) return;
-    const cleanRaw = rawText.trim();
-    const cleanOut = telegramFormatted.output.trim();
-    if (!cleanRaw || !cleanOut) {
-      setFeedback({ ok: false, text: "متن پیام نمی‌تواند خالی باشد." });
+  const handleSelectMediaFile = (file: File) => {
+    setFeedback(null);
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setFeedback({ ok: false, text: "حجم فایل رسانه نباید بیش از ۱۴ مگابایت باشد." });
       return;
     }
+    const mime = file.type.toLowerCase();
+    const isVideo = mime.startsWith("video/") || /\.(mp4|mov)$/i.test(file.name);
+    const isImage = mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+    if (!isVideo && !isImage) {
+      setFeedback({ ok: false, text: "فقط فایل‌های عکس (PNG, JPG, WebP, GIF) یا ویدیو (MP4) مجاز هستند." });
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      if (!result) {
+        setFeedback({ ok: false, text: "خواندن فایل انتخاب‌شده ناموفق بود." });
+        return;
+      }
+      setMediaData(result);
+      setMediaType(isVideo ? "video" : "photo");
+      setMediaName(file.name);
+      setMediaUrlInput("");
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const clearAttachedMedia = () => {
+    setMediaData("");
+    setMediaType(null);
+    setMediaName("");
+    setMediaUrlInput("");
+  };
+
+  const handlePublish = async (asDraft: boolean) => {
+    if (!effectiveChannel || !telegramFormatted) return;
+    const cleanRaw = rawText.trim();
+    const cleanOut = telegramFormatted.output.trim();
+    if (!cleanRaw && !hasAttachedMedia) {
+      setFeedback({ ok: false, text: "متن پیام نمی‌تواند خالی باشد یا باید یک عکس/ویدیو ضمیمه کنید." });
+      return;
+    }
+    if (!cleanOut && !hasAttachedMedia) {
+      setFeedback({ ok: false, text: "پس از پاکسازی متنی باقی نماند." });
+      return;
+    }
+
+    const storeRawText = cleanRaw || (effectiveMediaType === "video" ? "[ویدیوی بدون کپشن]" : "[تصویر بدون کپشن]");
+    const storeFormattedText =
+      cleanOut || (effectiveMediaType === "video" ? "[ویدیوی ارسالی]" : "[تصویر ارسالی]");
 
     setBusy(true);
     setFeedback(null);
@@ -118,31 +327,50 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
         const created = await createWorkspacePost({
           workspaceId,
           ownerId,
-          channelId: activeChannel.id,
-          channelName: activeChannel.name,
-          chatId: activeChannel.chatId,
-          rawText: cleanRaw,
-          formattedText: cleanOut,
+          channelId: effectiveChannel.id,
+          channelName: effectiveChannel.name,
+          chatId: effectiveChannel.chatId,
+          rawText: storeRawText,
+          formattedText: storeFormattedText,
           status: "DRAFT",
           telegramMessageId: 0,
           errorMessage: "",
         });
         onPostsChange([created, ...posts]);
         setRawText("");
+        clearAttachedMedia();
         setFeedback({ ok: true, text: "پیش‌نویس در فضای کاری شما ذخیره شد." });
         return;
+      }
+
+      let outboundMediaData = effectiveMediaUrl;
+      if (
+        hasAttachedMedia &&
+        effectiveMediaType === "photo" &&
+        burnWatermarkOnUpload &&
+        effectiveChannel.watermark.enabled &&
+        mediaData.startsWith("data:")
+      ) {
+        outboundMediaData = await applyWatermarkToImageDataUrl(
+          mediaData,
+          effectiveChannel,
+          randomWatermarkSeed
+        );
       }
 
       const res = await authedFetch("/api/telegram/publish", {
         method: "POST",
         body: JSON.stringify({
-          chatId: activeChannel.chatId,
+          chatId: effectiveChannel.chatId,
           text: cleanOut,
           parseMode: telegramFormatted.parseMode,
           disableNotification: silentMode,
           disableWebPagePreview: disablePreview,
-          channelId: activeChannel.id,
+          channelId: effectiveChannel.id,
           rawText: cleanRaw,
+          mediaType: hasAttachedMedia ? effectiveMediaType : undefined,
+          mediaData: hasAttachedMedia ? outboundMediaData : undefined,
+          mediaPosition,
         }),
       });
       const data = (await res.json()) as {
@@ -155,11 +383,11 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
       const created = await createWorkspacePost({
         workspaceId,
         ownerId,
-        channelId: activeChannel.id,
-        channelName: activeChannel.name,
-        chatId: activeChannel.chatId,
-        rawText: cleanRaw,
-        formattedText: cleanOut,
+        channelId: effectiveChannel.id,
+        channelName: effectiveChannel.name,
+        chatId: effectiveChannel.chatId,
+        rawText: storeRawText,
+        formattedText: storeFormattedText,
         status: res.ok && data.ok ? "PUBLISHED" : "FAILED",
         telegramMessageId: res.ok && data.ok ? data.messageId || 0 : 0,
         errorMessage: res.ok && data.ok ? "" : (data.error || "خطا در ارسال به تلگرام").slice(0, 300),
@@ -172,9 +400,10 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
             ? ` · پیام‌رسان‌های داخلی: ${data.relays.map((r) => `${r.messenger} (${r.detail})`).join("، ")}`
             : "";
         setRawText("");
+        clearAttachedMedia();
         setFeedback({
           ok: true,
-          text: `پیام با موفقیت در ${activeChannel.name} منتشر شد (شماره پیام ${data.messageId}).${relaySummary}`,
+          text: `پیام با موفقیت در ${effectiveChannel.name} منتشر شد (شماره پیام ${data.messageId}).${relaySummary}`,
         });
       } else {
         setFeedback({ ok: false, text: data.error || "انتشار پیام در تلگرام ناموفق بود." });
@@ -397,13 +626,139 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
           </div>
 
           <textarea
-            rows={8}
+            rows={7}
             maxLength={4096}
             value={rawText}
             onChange={(e) => setRawText(e.target.value)}
-            placeholder="متن پیام را بنویسید (تگ‌های HTML تلگرام مانند <b>بولد</b>، <i>ایتالیک</i>، <u>زیرخط</u>، <code>کد</code> و <a href='...'>لینک</a> پشتیبانی می‌شوند)..."
+            placeholder="متن پیام یا کپشن را بنویسید (تگ‌های HTML تلگرام مانند <b>بولد</b>، <i>ایتالیک</i>، <u>زیرخط</u>، <code>کد</code> و <a href='...'>لینک</a> پشتیبانی می‌شوند)..."
             className="w-full rounded-lg border border-slate-300 bg-slate-50/50 p-3.5 text-sm leading-7 text-slate-900 placeholder:text-slate-400 focus:border-sky-600 focus:bg-white focus:outline-none"
           />
+
+          {/* Multimedia Attachment & Layout Controls */}
+          <div className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-800">ضمیمه چندرسانه‌ای (عکس یا ویدیو)</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/quicktime"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) handleSelectMediaFile(file);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 text-sky-600" />
+                  <span>انتخاب عکس یا فیلم</span>
+                </button>
+                {hasAttachedMedia && (
+                  <button
+                    type="button"
+                    onClick={clearAttachedMedia}
+                    className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>حذف ضمیمه</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {mediaData ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-2.5 text-xs">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  {mediaType === "video" ? (
+                    <Video className="h-5 w-5 shrink-0 text-sky-600" />
+                  ) : (
+                    <img
+                      src={mediaData}
+                      alt="پیش‌نمایش فایل ضمیمه"
+                      className="h-10 w-14 shrink-0 rounded object-cover"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-slate-900">{mediaName || "فایل انتخاب‌شده"}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {mediaType === "video" ? "ویدیو آماده ارسال" : "تصویر آماده ارسال"}
+                    </div>
+                  </div>
+                </div>
+                {mediaType === "photo" && activeChannel.watermark.enabled && (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={burnWatermarkOnUpload}
+                      onChange={(e) => setBurnWatermarkOnUpload(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-sky-600"
+                    />
+                    <span>درج خودکار واترمارک روی عکس</span>
+                  </label>
+                )}
+              </div>
+            ) : (
+              <input
+                type="url"
+                dir="ltr"
+                value={mediaUrlInput}
+                onChange={(e) => setMediaUrlInput(e.target.value)}
+                placeholder="یا نشانی مستقیم عکس/ویدیو (https://...)"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-800 placeholder:text-slate-400 focus:border-sky-600 focus:outline-none"
+              />
+            )}
+
+            <div className="grid grid-cols-1 gap-3 border-t border-slate-200/80 pt-3 sm:grid-cols-2">
+              <div>
+                <div className="mb-1.5 text-[11px] font-semibold text-slate-600">
+                  جایگاه عکس/ویدیو نسبت به متن
+                </div>
+                <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-200/70 p-1">
+                  {(["top", "bottom"] as const).map((pos) => (
+                    <button
+                      key={pos}
+                      type="button"
+                      onClick={() => setMediaPosition(pos)}
+                      className={`rounded-md py-1.5 text-xs font-semibold transition-colors ${
+                        mediaPosition === pos
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {pos === "top" ? "بالای متن" : "پایین متن"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1.5 text-[11px] font-semibold text-slate-600">
+                  جایگاه امضا در کپشن
+                </div>
+                <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-200/70 p-1">
+                  {(["start", "middle", "end"] as const).map((pos) => (
+                    <button
+                      key={pos}
+                      type="button"
+                      onClick={() => setSignaturePosition(pos)}
+                      className={`rounded-md py-1.5 text-xs font-semibold transition-colors ${
+                        signaturePosition === pos
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {SIGNATURE_POSITION_LABELS[pos]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-4">
@@ -434,7 +789,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
           <div className="mt-5 flex flex-wrap items-center gap-3">
             <button
               type="button"
-              disabled={busy || !botConfigured || !rawText.trim()}
+              disabled={busy || !botConfigured || (!rawText.trim() && !hasAttachedMedia)}
               onClick={() => void handlePublish(false)}
               className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:bg-slate-300"
             >
@@ -443,7 +798,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
             </button>
             <button
               type="button"
-              disabled={busy || !rawText.trim()}
+              disabled={busy || (!rawText.trim() && !hasAttachedMedia)}
               onClick={() => void handlePublish(true)}
               className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -469,13 +824,18 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
             mode="post"
             botName={botName}
             botUsername={botUsername}
-            channel={{ ...activeChannel, silentMode, disableWebPagePreview: disablePreview }}
+            channel={effectiveChannel}
             defaultSignature={defaultSignature}
             rawText={rawText}
             messenger={previewMessenger}
             onChangeMessenger={setPreviewMessenger}
-            showPhotoToggle
+            showPhotoToggle={!hasAttachedMedia}
             defaultShowPhoto={false}
+            randomSeed={randomWatermarkSeed}
+            onRerollRandomWatermark={() => setRandomWatermarkSeed((s) => s + 1)}
+            customMediaUrl={hasAttachedMedia ? effectiveMediaUrl : null}
+            customMediaType={hasAttachedMedia ? effectiveMediaType : null}
+            mediaPositionOverride={mediaPosition}
           />
           {formatted?.messengerNote && (
             <p className="px-1 text-xs leading-6 text-slate-500">

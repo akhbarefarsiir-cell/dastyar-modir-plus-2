@@ -131,7 +131,9 @@ service cloud.firestore {
           'useDefaultSignature', 'signature', 'verifiedTitle', 'generalCleanup',
           'removeTelegramIds', 'removeHashtags', 'removeInternalLinks',
           'removeExternalLinks', 'removeInternalHyperlinks', 'removeExternalHyperlinks',
-          'customRules', 'watermarkEnabled', 'watermarkText', 'watermarkPosition', 'watermarkOpacity',
+          'customRules', 'watermarkEnabled', 'watermarkMode', 'watermarkText',
+          'watermarkImageUrl', 'watermarkPosition', 'watermarkOpacity', 'watermarkSize',
+          'signaturePosition', 'mediaPosition',
           'fontPreset', 'silentMode', 'disableWebPagePreview',
           'relays', 'createdAt', 'updatedAt'
         ]) &&
@@ -154,9 +156,14 @@ service cloud.firestore {
         isValidRuleScope(data.removeExternalHyperlinks) &&
         (!('customRules' in data) || (data.customRules is list && data.customRules.size() <= 20 && (data.customRules.size() == 0 || data.customRules[0] is map))) &&
         data.watermarkEnabled is bool &&
+        (!('watermarkMode' in data) || (data.watermarkMode is string && data.watermarkMode in ['text', 'image'])) &&
         data.watermarkText is string && data.watermarkText.size() <= 80 &&
-        data.watermarkPosition is string && data.watermarkPosition in ['bottom-right', 'bottom-left', 'top-right', 'top-left', 'center'] &&
+        (!('watermarkImageUrl' in data) || (data.watermarkImageUrl is string && data.watermarkImageUrl.size() <= 80000 && (data.watermarkImageUrl == '' || data.watermarkImageUrl.matches('^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|^https://.+')))) &&
+        data.watermarkPosition is string && data.watermarkPosition in ['bottom-right', 'bottom-left', 'top-right', 'top-left', 'center', 'random'] &&
         data.watermarkOpacity is number && data.watermarkOpacity >= 20 && data.watermarkOpacity <= 100 &&
+        (!('watermarkSize' in data) || (data.watermarkSize is number && data.watermarkSize >= 50 && data.watermarkSize <= 200)) &&
+        (!('signaturePosition' in data) || (data.signaturePosition is string && data.signaturePosition in ['start', 'middle', 'end'])) &&
+        (!('mediaPosition' in data) || (data.mediaPosition is string && data.mediaPosition in ['top', 'bottom'])) &&
         (!('fontPreset' in data) || (data.fontPreset is string && data.fontPreset in ['default', 'vazirmatn_bold', 'vazirmatn_medium', 'mono'])) &&
         (!('silentMode' in data) || data.silentMode is bool) &&
         (!('disableWebPagePreview' in data) || data.disableWebPagePreview is bool) &&
@@ -224,13 +231,14 @@ service cloud.firestore {
 
     function isValidPlatformScreen(data, screenId) {
       return data.keys().hasAll(['screenId', 'title', 'message', 'buttons', 'updatedAt']) &&
-        data.keys().hasOnly(['screenId', 'title', 'message', 'buttons', 'updatedAt']) &&
+        data.keys().hasOnly(['screenId', 'title', 'message', 'buttons', 'submenus', 'updatedAt']) &&
         data.screenId == screenId &&
         data.screenId in ['force_sub', 'workspace_naming', 'pre_sub', 'main_panel', 'channel_menu', 'platform_admin'] &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
         data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
         data.buttons is list && data.buttons.size() <= 20 &&
         (data.buttons.size() == 0 || data.buttons[0] is map) &&
+        (!('submenus' in data) || (data.submenus is list && data.submenus.size() <= 20 && (data.submenus.size() == 0 || data.submenus[0] is map))) &&
         data.updatedAt is timestamp;
     }
 
@@ -372,7 +380,9 @@ service cloud.firestore {
                 'signature', 'verifiedTitle', 'generalCleanup',
                 'removeTelegramIds', 'removeHashtags', 'removeInternalLinks',
                 'removeExternalLinks', 'removeInternalHyperlinks', 'removeExternalHyperlinks',
-                'customRules', 'watermarkEnabled', 'watermarkText', 'watermarkPosition', 'watermarkOpacity',
+                'customRules', 'watermarkEnabled', 'watermarkMode', 'watermarkText',
+                'watermarkImageUrl', 'watermarkPosition', 'watermarkOpacity', 'watermarkSize',
+                'signaturePosition', 'mediaPosition',
                 'fontPreset', 'silentMode', 'disableWebPagePreview',
                 'relays', 'updatedAt'
               ])) ||

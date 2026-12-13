@@ -6,7 +6,7 @@ interface QuickStartGuideProps {
   botUsername: string;
   channelCount: number;
   hasPublishedPost: boolean;
-  activeTab: "publish" | "channels" | "bot" | "subscription";
+  activeTab: "publish" | "channels" | "reports" | "bot" | "subscription";
   onGoToChannels: () => void;
   onGoToPublish: () => void;
   onGoToBot: () => void;

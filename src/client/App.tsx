@@ -1,4 +1,5 @@
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
+import { BarChart3, Bot, Radio, Send, Settings, ShieldCheck } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createDefaultStudioConfig,
@@ -13,6 +14,7 @@ import { PublicLanding } from "./components/PublicLanding";
 import { PublishCenter } from "./components/PublishCenter";
 import { QuickStartGuide } from "./components/QuickStartGuide";
 import { RealTelegramBotPanel } from "./components/RealTelegramBotPanel";
+import { ReportsPanel } from "./components/ReportsPanel";
 import { SubscriptionPanel } from "./components/SubscriptionPanel";
 import { WorkspaceChannelsPanel } from "./components/WorkspaceChannelsPanel";
 import { auth, authedFetch, googleProvider } from "./firebase";
@@ -40,7 +42,7 @@ import {
   type WorkspaceDoc,
 } from "./firestoreService";
 
-type DashboardTab = "publish" | "channels" | "bot" | "subscription" | "admin";
+type DashboardTab = "publish" | "channels" | "reports" | "bot" | "subscription" | "admin";
 type StoredChannel = ChannelConfig & { verifiedTitle: string };
 
 const defaults = createDefaultStudioConfig();
@@ -81,6 +83,7 @@ export const App: React.FC = () => {
     defaults.forceSubChannels
   );
   const [plans, setPlans] = useState<PlanDoc[]>(DEFAULT_PLANS);
+  const [bundleLoaded, setBundleLoaded] = useState(false);
 
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [profile, setProfile] = useState<UserProfileDoc | null>(null);
@@ -114,11 +117,15 @@ export const App: React.FC = () => {
         // Leave default unconfigured flags.
       }
 
-      const bundle = await loadPublicPlatformBundle();
-      setPlatform(bundle.platform);
-      setScreens(bundle.screens);
-      setForceSubChannels(bundle.forceSubChannels);
-      setPlans(bundle.plans);
+      try {
+        const bundle = await loadPublicPlatformBundle();
+        setPlatform(bundle.platform);
+        setScreens(bundle.screens);
+        setForceSubChannels(bundle.forceSubChannels);
+        setPlans(bundle.plans);
+      } finally {
+        setBundleLoaded(true);
+      }
     })();
   }, []);
 
@@ -221,13 +228,6 @@ export const App: React.FC = () => {
           if (!cancelled) {
             setAdminMeta(loadedMeta);
           }
-          void syncRuntimeToServer({
-            platform,
-            screens,
-            forceSubChannels,
-            channels: chs,
-            adminMeta: loadedMeta,
-          });
         } else if (activeTab === "admin") {
           setActiveTab("publish");
         }
@@ -241,6 +241,36 @@ export const App: React.FC = () => {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authReady, user?.uid]);
+
+  // Sync fresh Firestore bundle & workspace channels once both are hydrated
+  useEffect(() => {
+    if (!isAdmin || !bundleLoaded || loadingWorkspace || !workspace) return;
+    void syncRuntimeToServer();
+  }, [isAdmin, bundleLoaded, loadingWorkspace, workspace?.id, syncRuntimeToServer]);
+
+  // Re-sync automatically if the backend container restarted while the admin tab stayed open
+  useEffect(() => {
+    if (!isAdmin || !bundleLoaded || channels.length === 0) return;
+    const checkAndResync = async () => {
+      if (document.visibilityState === "hidden") return;
+      try {
+        const res = await fetch("/api/telegram/status");
+        if (!res.ok) return;
+        const data = (await res.json()) as { channelsCount?: number };
+        if (data.channelsCount === 0) {
+          void syncRuntimeToServer();
+        }
+      } catch {
+        // Ignore transient network errors.
+      }
+    };
+    window.addEventListener("focus", checkAndResync);
+    document.addEventListener("visibilitychange", checkAndResync);
+    return () => {
+      window.removeEventListener("focus", checkAndResync);
+      document.removeEventListener("visibilitychange", checkAndResync);
+    };
+  }, [isAdmin, bundleLoaded, channels.length, syncRuntimeToServer]);
 
   const handleSignIn = async (selectedPlanId?: string) => {
     setAuthError(null);
@@ -283,12 +313,13 @@ export const App: React.FC = () => {
     );
   }
 
-  const navItems: Array<{ id: DashboardTab; label: string }> = [
-    { id: "publish", label: "انتشار و پست‌ها" },
-    { id: "channels", label: "کانال‌ها" },
-    { id: "bot", label: "اتصال ربات" },
-    { id: "subscription", label: "تنظیمات و اشتراک" },
-    ...(isAdmin ? [{ id: "admin" as const, label: "مدیریت کل" }] : []),
+  const navItems: Array<{ id: DashboardTab; label: string; Icon: React.FC<{ className?: string }> }> = [
+    { id: "publish", label: "انتشار", Icon: Send },
+    { id: "channels", label: "کانال‌ها", Icon: Radio },
+    { id: "reports", label: "گزارش‌ها", Icon: BarChart3 },
+    { id: "bot", label: "اتصال ربات", Icon: Bot },
+    { id: "subscription", label: "تنظیمات و اشتراک", Icon: Settings },
+    ...(isAdmin ? [{ id: "admin" as const, label: "مدیریت کل", Icon: ShieldCheck }] : []),
   ];
 
   const currentPlan = plans.find((p) => p.id === profile?.plan);
@@ -298,7 +329,7 @@ export const App: React.FC = () => {
     <div className="min-h-screen bg-[#F6F7F9] text-slate-900">
       {/* Strict 3-zone top bar */}
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white">
-        <div className="mx-auto flex h-14 max-w-[1320px] items-center justify-between gap-8 px-4 sm:px-6">
+        <div className="mx-auto flex h-14 max-w-[1320px] items-center justify-between gap-6 px-4 sm:px-6">
           <a
             href="/"
             onClick={(e) => {
@@ -310,21 +341,22 @@ export const App: React.FC = () => {
             {platform.botName}
           </a>
 
-          <nav className="hidden items-center gap-6 md:flex" aria-label="ناوبری پنل">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
+          <nav className="hidden items-center gap-5 md:flex" aria-label="ناوبری پنل">
+            {navItems.map(({ id, label, Icon }) => {
+              const active = activeTab === id;
               return (
                 <button
-                  key={item.id}
+                  key={id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`shrink-0 whitespace-nowrap border-b-2 py-4 text-sm font-semibold transition-colors ${
+                  onClick={() => setActiveTab(id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 py-4 text-sm font-semibold transition-colors ${
                     active
                       ? "border-sky-600 text-slate-900"
                       : "border-transparent text-slate-500 hover:text-slate-900"
                   }`}
                 >
-                  {item.label}
+                  <Icon className={`h-4 w-4 ${active ? "text-sky-600" : "text-slate-400"}`} />
+                  <span>{label}</span>
                 </button>
               );
             })}
@@ -342,16 +374,17 @@ export const App: React.FC = () => {
 
       {/* Mobile non-sticky navigation row */}
       <nav className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2 md:hidden">
-        {navItems.map((item) => (
+        {navItems.map(({ id, label, Icon }) => (
           <button
-            key={item.id}
+            key={id}
             type="button"
-            onClick={() => setActiveTab(item.id)}
-            className={`shrink-0 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold ${
-              activeTab === item.id ? "bg-slate-900 text-white" : "text-slate-600"
+            onClick={() => setActiveTab(id)}
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold ${
+              activeTab === id ? "bg-slate-900 text-white" : "text-slate-600"
             }`}
           >
-            {item.label}
+            <Icon className="h-3.5 w-3.5" />
+            <span>{label}</span>
           </button>
         ))}
       </nav>
@@ -451,6 +484,8 @@ export const App: React.FC = () => {
                 }}
                 defaultSignature={workspace.defaultSignature}
                 botConfigured={botConfigured}
+                relaysConfigured={relaysConfigured}
+                onGoToMessengerGuide={() => setActiveTab("subscription")}
                 platformModules={{
                   rubika: platform.modules.rubika && workspace.modules.rubika,
                   bale: platform.modules.bale && workspace.modules.bale,
@@ -459,6 +494,26 @@ export const App: React.FC = () => {
                   igap: platform.modules.igap && workspace.modules.igap,
                   transfer_bots: platform.modules.transfer_bots && workspace.modules.transfer_bots,
                 }}
+              />
+            )}
+
+            {activeTab === "reports" && (
+              <ReportsPanel
+                botUsername={platform.botUsername || DEFAULT_BOT_USERNAME}
+                isAdmin={isAdmin}
+                channels={channels}
+                posts={posts}
+                relaysConfigured={relaysConfigured}
+                modules={{
+                  rubika: platform.modules.rubika && workspace.modules.rubika,
+                  bale: platform.modules.bale && workspace.modules.bale,
+                  eitaa: platform.modules.eitaa && workspace.modules.eitaa,
+                  soroush: platform.modules.soroush && workspace.modules.soroush,
+                  igap: platform.modules.igap && workspace.modules.igap,
+                  transfer_bots: platform.modules.transfer_bots && workspace.modules.transfer_bots,
+                }}
+                onGoToMessengerGuide={() => setActiveTab("subscription")}
+                onGoToPublish={() => setActiveTab("publish")}
               />
             )}
 
@@ -474,10 +529,12 @@ export const App: React.FC = () => {
               <SubscriptionPanel
                 profile={profile}
                 workspace={workspace}
-                channelCount={channels.length}
+                channels={channels}
+                relaysConfigured={relaysConfigured}
                 plans={plans}
                 requests={requests}
                 initialSelectedPlanId={pendingPlanId}
+                onGoToChannels={() => setActiveTab("channels")}
                 onWorkspaceChange={(nextWs) => {
                   setWorkspace(nextWs);
                   if (isAdmin) {
