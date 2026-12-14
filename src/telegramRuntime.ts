@@ -160,6 +160,88 @@ const RUNTIME_STORE_FILE = path.join(projectRoot, "data", "bot-runtime.json");
 const RELAY_SECRETS_FILE = path.join(projectRoot, "data", "relay-secrets.json");
 const SOCIAL_SECRETS_FILE = path.join(projectRoot, "data", "social-secrets.json");
 const SCHEDULER_FILE = path.join(projectRoot, "data", "scheduled-jobs.json");
+const POST_MEDIA_DIR = path.join(projectRoot, "data", "post-media");
+const LOCAL_MEDIA_FILENAME_RE = /^pm_[a-zA-Z0-9_-]{8,64}\.(jpg|jpeg|png|webp|gif|mp4|mov)$/;
+const LOCAL_MEDIA_PATH_RE = /^\/api\/media\/(pm_[a-zA-Z0-9_-]{8,64}\.(jpg|jpeg|png|webp|gif|mp4|mov))$/;
+
+const EXT_TO_MIME: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+};
+
+export function isStoredMediaPath(raw: string): boolean {
+  return LOCAL_MEDIA_PATH_RE.test(raw.trim());
+}
+
+export function savePostMediaBuffer(input: {
+  buffer: Buffer;
+  mime: string;
+  ext: string;
+}): string {
+  const rawExt = input.ext.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const safeExt = EXT_TO_MIME[rawExt] ? rawExt : input.mime.includes("video") ? "mp4" : "jpg";
+  fs.mkdirSync(POST_MEDIA_DIR, { recursive: true });
+  const filename = `pm_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}.${safeExt}`;
+  const fullPath = path.join(POST_MEDIA_DIR, filename);
+  fs.writeFileSync(fullPath, input.buffer);
+
+  try {
+    const entries = fs.readdirSync(POST_MEDIA_DIR)
+      .filter((name) => LOCAL_MEDIA_FILENAME_RE.test(name))
+      .map((name) => {
+        const p = path.join(POST_MEDIA_DIR, name);
+        return { name, p, mtime: fs.statSync(p).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const stale of entries.slice(160)) {
+      fs.unlinkSync(stale.p);
+    }
+  } catch {
+    // Non-fatal cleanup failure
+  }
+
+  return `/api/media/${filename}`;
+}
+
+export function readStoredMediaFile(
+  filenameOrPath: string
+): { buffer: Buffer; mime: string; ext: string } | null {
+  const trimmed = filenameOrPath.trim();
+  const filename = trimmed.startsWith("/api/media/")
+    ? trimmed.slice("/api/media/".length)
+    : trimmed;
+  if (!LOCAL_MEDIA_FILENAME_RE.test(filename)) return null;
+  const resolved = path.resolve(POST_MEDIA_DIR, filename);
+  if (!resolved.startsWith(path.resolve(POST_MEDIA_DIR) + path.sep)) return null;
+  try {
+    if (!fs.existsSync(resolved)) return null;
+    const buffer = fs.readFileSync(resolved);
+    const ext = path.extname(filename).slice(1).toLowerCase();
+    const mime = EXT_TO_MIME[ext] || "application/octet-stream";
+    return { buffer, mime, ext };
+  } catch {
+    return null;
+  }
+}
+
+export async function resolvePostMediaFromRef(
+  mediaRef: string
+): Promise<MediaBufferInput | null> {
+  const trimmed = mediaRef.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("data:")) {
+    return decodeDataUrlBuffer(trimmed);
+  }
+  if (isStoredMediaPath(trimmed)) {
+    return readStoredMediaFile(trimmed);
+  }
+  return resolveMediaBuffer(trimmed);
+}
 
 interface RelaySecretsStore {
   tokens: Partial<Record<DomesticMessengerKey, string>>;
@@ -529,6 +611,12 @@ export function setRuntimeConfig(
 
 export function getForumTopicBindings(): ForumTopicBinding[] {
   return runtimeConfig.topicForumBindings ?? [];
+}
+
+export function updateForumTopicBindings(next: ForumTopicBinding[]): ForumTopicBinding[] {
+  runtimeConfig.topicForumBindings = sanitizeForumBindings(next);
+  persistRuntimeConfig();
+  return runtimeConfig.topicForumBindings;
 }
 
 export function resetRuntimeConfig(): StudioConfig {
@@ -1012,6 +1100,65 @@ export async function sendTelegramMediaPost(
     reply_markup: replyMarkup,
   });
   return mediaRes;
+}
+
+export async function editTelegramMessageMedia(opts: {
+  chatId: string | number;
+  messageId: number;
+  mediaType: "photo" | "video";
+  mediaSource: string;
+  mediaBuffer?: MediaBufferAttachment;
+  caption?: string;
+  parseMode?: "HTML" | "plain";
+}): Promise<TelegramApiResponse<unknown>> {
+  const caption = (opts.caption ?? "").trim().slice(0, 1024);
+  const parseMode = caption && opts.parseMode !== "plain" ? "HTML" : undefined;
+
+  const uploadBlob = opts.mediaBuffer
+    ? {
+        blob: new Blob([new Uint8Array(opts.mediaBuffer.buffer)], {
+          type: opts.mediaBuffer.mime,
+        }),
+        filename: opts.mediaBuffer.filename,
+      }
+    : opts.mediaSource.startsWith("data:")
+      ? (() => {
+          const parsed = dataUrlToBlob(opts.mediaSource);
+          return parsed ? { blob: parsed.blob, filename: `dastyar-media.${parsed.ext}` } : null;
+        })()
+      : null;
+
+  if (uploadBlob) {
+    const form = new FormData();
+    form.append("chat_id", String(opts.chatId));
+    form.append("message_id", String(opts.messageId));
+    form.append(
+      "media",
+      JSON.stringify({
+        type: opts.mediaType,
+        media: "attach://dastyar_media",
+        ...(caption ? { caption } : { caption: "" }),
+        ...(parseMode ? { parse_mode: parseMode } : {}),
+      })
+    );
+    form.append("dastyar_media", uploadBlob.blob, uploadBlob.filename);
+    return callTelegramMultipart("editMessageMedia", form, 60_000);
+  }
+
+  return callTelegramApi(
+    "editMessageMedia",
+    {
+      chat_id: opts.chatId,
+      message_id: opts.messageId,
+      media: {
+        type: opts.mediaType,
+        media: opts.mediaSource,
+        caption,
+        ...(parseMode ? { parse_mode: parseMode } : {}),
+      },
+    },
+    25_000
+  );
 }
 
 async function sendToSingleDomesticRelay(options: {
@@ -1827,12 +1974,13 @@ export async function setupGroupForumTopics(options: {
         return b.targetChannelId === spec.targetChannelId;
       }
       if (spec.targetType === "reports") return true;
-      return b.groupName.toLowerCase() === spec.groupName.toLowerCase();
+      // Do not let a General-chat (threadId === 0) binding block creating the dedicated category topic
+      return Number(b.threadId || 0) > 0 && b.groupName.toLowerCase() === spec.groupName.toLowerCase();
     });
 
     if (already && onlyMissing) {
       skippedCount += 1;
-      summaryLines.push(`⏭ موجود بود: ${already.topicTitle}`);
+      summaryLines.push(`⏭ موجود بود: ${already.topicTitle} (#${already.threadId})`);
       continue;
     }
 
@@ -1868,7 +2016,7 @@ export async function setupGroupForumTopics(options: {
     );
     nextBindings.push(createdBinding);
     createdCount += 1;
-    summaryLines.push(`✅ ساخته شد: ${createdBinding.topicTitle}`);
+    summaryLines.push(`✅ ساخته شد: ${createdBinding.topicTitle} (#${threadId})`);
 
     await callTelegramApi("sendMessage", {
       chat_id: chat.id,
@@ -1975,8 +2123,21 @@ export function createScheduledJob(input: {
   if (!input.rawText.trim() && !input.mediaUrl?.trim()) {
     return { ok: false, error: "متن پیام یا رسانه باید وارد شود." };
   }
-  if (input.mediaUrl?.trim() && safeExternalUrl(input.mediaUrl.trim()) === null && !input.mediaUrl.startsWith("data:")) {
+  let normalizedMediaUrl = input.mediaUrl?.trim() || undefined;
+  if (
+    normalizedMediaUrl &&
+    safeExternalUrl(normalizedMediaUrl) === null &&
+    !normalizedMediaUrl.startsWith("data:") &&
+    !isStoredMediaPath(normalizedMediaUrl)
+  ) {
     return { ok: false, error: "نشانی رسانه معتبر نیست." };
+  }
+  if (normalizedMediaUrl && normalizedMediaUrl.startsWith("data:")) {
+    const decoded = decodeDataUrlBuffer(normalizedMediaUrl);
+    if (!decoded) {
+      return { ok: false, error: "فرمت فایل رسانه معتبر نیست." };
+    }
+    normalizedMediaUrl = savePostMediaBuffer(decoded);
   }
 
   let nextRunMs = Date.now() + 60_000;
@@ -2012,7 +2173,7 @@ export function createScheduledJob(input: {
     channelNames: finalChannels.map((c) => c.name),
     rawText: input.rawText.trim().slice(0, 4096),
     mediaType: input.mediaType,
-    mediaUrl: input.mediaUrl?.trim() || undefined,
+    mediaUrl: normalizedMediaUrl,
     boldFirstLine: input.boldFirstLine,
     kind: input.kind,
     delayMinutes,
@@ -2077,9 +2238,7 @@ async function executeScheduledJob(job: ScheduledJobRecord): Promise<void> {
 
   let resolvedInput: MediaBufferInput | null = null;
   if (job.mediaType && job.mediaUrl) {
-    resolvedInput = job.mediaUrl.startsWith("data:")
-      ? decodeDataUrlBuffer(job.mediaUrl)
-      : await resolveMediaBuffer(job.mediaUrl);
+    resolvedInput = await resolvePostMediaFromRef(job.mediaUrl);
   }
 
   let okCount = 0;
@@ -2365,6 +2524,7 @@ interface TelegramUpdate {
     message_id?: number;
     message_thread_id?: number;
     is_topic_message?: boolean;
+    is_automatic_forward?: boolean;
     forum_topic_created?: { name?: string };
     reply_to_message?: {
       forum_topic_created?: { name?: string };
@@ -2376,7 +2536,13 @@ interface TelegramUpdate {
       username?: string;
       is_forum?: boolean;
     };
-    from?: { id?: number; username?: string };
+    sender_chat?: {
+      id?: number;
+      type?: string;
+      title?: string;
+      username?: string;
+    };
+    from?: { id?: number; is_bot?: boolean; username?: string };
     text?: string;
     caption?: string;
     photo?: TelegramPhotoSize[];
@@ -2387,8 +2553,12 @@ interface TelegramUpdate {
   callback_query?: {
     id?: string;
     data?: string;
-    from?: { id?: number; username?: string };
-    message?: { chat?: { id?: number; type?: string }; message_thread_id?: number };
+    from?: { id?: number; is_bot?: boolean; username?: string };
+    message?: {
+      chat?: { id?: number; type?: string; title?: string };
+      message_thread_id?: number;
+      reply_to_message?: { forum_topic_created?: { name?: string } };
+    };
   };
 }
 
@@ -2792,14 +2962,84 @@ function prunePendingPublishPicks(): void {
   }
 }
 
-async function isAuthorizedGroupSender(chatId: number, userId: number): Promise<boolean> {
-  if (isAuthorizedTelegramAdmin(userId)) return true;
+const unboundTopicPromptCooldowns = new Map<string, number>();
+
+async function isAuthorizedGroupSender(
+  chatId: number,
+  userId: number,
+  msg?: TelegramUpdate["message"]
+): Promise<boolean> {
+  if (userId > 0 && isAuthorizedTelegramAdmin(userId)) return true;
+
+  // Anonymous group admin (GroupAnonymousBot: 1087968824) posting on behalf of this group
+  if (msg?.sender_chat?.id && Number(msg.sender_chat.id) === Number(chatId)) {
+    return true;
+  }
+
+  // Linked channel or registered workspace channel posting in the group
+  if (msg?.sender_chat?.id) {
+    const senderCid = String(msg.sender_chat.id).trim();
+    const senderUser = (msg.sender_chat.username || "").trim().toLowerCase();
+    const matchesChannel = runtimeConfig.channels.some((ch) => {
+      const target = ch.chatId.trim().toLowerCase();
+      return target === senderCid || (senderUser && target === `@${senderUser}`);
+    });
+    if (matchesChannel) return true;
+  }
+
+  if (!userId || userId === 1087968824 || userId === 136817688) {
+    return false;
+  }
+
   const res = await callTelegramApi<{ status?: string }>("getChatMember", {
     chat_id: chatId,
     user_id: userId,
   });
   if (!res.ok || !res.result?.status) return false;
   return res.result.status === "administrator" || res.result.status === "creator";
+}
+
+function getKnownQuickBindGroups(): string[] {
+  const knownGroups: string[] = [];
+  const seen = new Set<string>();
+  const pushGrp = (name: string) => {
+    const clean = normalizeTopicGroupName(name);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    knownGroups.push(clean);
+  };
+  for (const g of collectChannelGroups(runtimeConfig.channels)) pushGrp(g.name);
+  for (const preset of DEFAULT_TOPIC_GROUP_PRESETS) pushGrp(preset);
+  return knownGroups;
+}
+
+function buildQuickGroupBindKeyboard(threadId: number): OutboundInlineButton[][] {
+  const knownGroups = getKnownQuickBindGroups();
+  const rows: OutboundInlineButton[][] = [];
+  const topGroups = knownGroups.slice(0, 6);
+  for (let i = 0; i < topGroups.length; i += 2) {
+    const pair = topGroups.slice(i, i + 2);
+    rows.push(
+      pair.map((grp, offset) => ({
+        text: `🏷 دسته «${grp}»`,
+        callback_data: `grpbnd:${threadId}:gi:${i + offset}`,
+      }))
+    );
+  }
+  const topChannels = runtimeConfig.channels.slice(0, 4);
+  for (let i = 0; i < topChannels.length; i += 2) {
+    const pair = topChannels.slice(i, i + 2);
+    rows.push(
+      pair.map((ch, offset) => ({
+        text: `📣 کانال ${ch.name.slice(0, 18)}`,
+        callback_data: `grpbnd:${threadId}:ci:${i + offset}`,
+      }))
+    );
+  }
+  rows.push([{ text: "🩺 گزارشات و باگ‌های ربات", callback_data: `grpbnd:${threadId}:rep` }]);
+  return rows;
 }
 
 async function executePreviewAndPublishPipeline(options: {
@@ -2812,6 +3052,8 @@ async function executePreviewAndPublishPipeline(options: {
   routingBadge?: string;
 }): Promise<void> {
   const { chatId, replyToMessageId, threadId, rawText, inboundMedia, targets, routingBadge } = options;
+  if (targets.length === 0) return;
+
   const msgSeed = replyToMessageId || Date.now();
   let downloadedPromise: Promise<MediaBufferInput | null> | null = null;
   const getDownloadedInbound = () => {
@@ -2825,66 +3067,79 @@ async function executePreviewAndPublishPipeline(options: {
 
   // 1. Reply with transformed preview (and watermarked media)
   const previewChannel = targets[0];
-  const previewFormatted = formatCaption({
-    rawText,
-    channel: previewChannel,
-    defaultChannelSignature: runtimeConfig.defaultChannelSignature,
-    messenger: "telegram",
-    hasMedia: Boolean(inboundMedia),
-  });
-  const previewWmBuffer = await prepareWatermarkedMediaForChannel({
-    ch: previewChannel,
-    inboundMedia,
-    seed: msgSeed,
-    downloadPromise: getDownloadedInbound,
-    wmCache,
-  });
-
-  if (inboundMedia) {
-    const previewCaption =
-      previewFormatted.output.trim() || "🖼 <i>پیش‌نمایش خروجی ربات (بدون کپشن / امضا)</i>";
-    await sendTelegramMediaPost({
-      chatId,
-      mediaType: inboundMedia.kind,
-      mediaSource: inboundMedia.fileId,
-      mediaBuffer: previewWmBuffer,
-      caption: previewCaption,
-      parseMode: previewFormatted.output.trim() ? previewFormatted.parseMode : "HTML",
-      mediaPosition: previewChannel.mediaPosition || "top",
-      disableWebPagePreview: Boolean(previewChannel.disableWebPagePreview),
-      replyToMessageId,
-      messageThreadId: threadId,
+  try {
+    const previewFormatted = formatCaption({
+      rawText,
+      channel: previewChannel,
+      defaultChannelSignature: runtimeConfig.defaultChannelSignature,
+      messenger: "telegram",
+      hasMedia: Boolean(inboundMedia),
     });
-  } else {
-    const previewText =
-      previewFormatted.output.trim() ||
-      "⚠️ پس از اعمال قواعد پاکسازی و حذف عبارات، متنی برای نمایش باقی نماند.";
-    await callTelegramApi("sendMessage", {
-      chat_id: chatId,
-      message_thread_id: threadId && threadId > 0 ? threadId : undefined,
-      text: previewText,
-      parse_mode: "HTML",
-      disable_web_page_preview: Boolean(previewChannel.disableWebPagePreview),
-      reply_to_message_id: replyToMessageId,
-      allow_sending_without_reply: true,
-    });
-  }
-
-  // 2. Publish to every target channel with its own cleanup rules, signature & watermark
-  const reportLines: string[] = [];
-  for (const ch of targets) {
-    const chWmBuffer = await prepareWatermarkedMediaForChannel({
-      ch,
+    const previewWmBuffer = await prepareWatermarkedMediaForChannel({
+      ch: previewChannel,
       inboundMedia,
       seed: msgSeed,
       downloadPromise: getDownloadedInbound,
       wmCache,
     });
-    reportLines.push(await publishPostToChannel(ch, rawText, "telegram", inboundMedia, chWmBuffer));
+
+    if (inboundMedia) {
+      const previewCaption =
+        previewFormatted.output.trim() || "🖼 <i>پیش‌نمایش خروجی ربات (بدون کپشن / امضا)</i>";
+      await sendTelegramMediaPost({
+        chatId,
+        mediaType: inboundMedia.kind,
+        mediaSource: inboundMedia.fileId,
+        mediaBuffer: previewWmBuffer,
+        caption: previewCaption,
+        parseMode: previewFormatted.output.trim() ? previewFormatted.parseMode : "HTML",
+        mediaPosition: previewChannel.mediaPosition || "top",
+        disableWebPagePreview: Boolean(previewChannel.disableWebPagePreview),
+        replyToMessageId,
+        messageThreadId: threadId,
+      });
+    } else {
+      const previewText =
+        previewFormatted.output.trim() ||
+        "⚠️ پس از اعمال قواعد پاکسازی و حذف عبارات، متنی برای نمایش باقی نماند.";
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        message_thread_id: threadId && threadId > 0 ? threadId : undefined,
+        text: previewText,
+        parse_mode: "HTML",
+        disable_web_page_preview: Boolean(previewChannel.disableWebPagePreview),
+        reply_to_message_id: replyToMessageId,
+        allow_sending_without_reply: true,
+      });
+    }
+  } catch (err) {
+    console.warn("[dastyar] Preview reply failed:", err);
+  }
+
+  // 2. Publish to every target channel independently (never abort remaining channels if one fails)
+  const reportLines: string[] = [];
+  for (const ch of targets) {
+    try {
+      const chWmBuffer = await prepareWatermarkedMediaForChannel({
+        ch,
+        inboundMedia,
+        seed: msgSeed,
+        downloadPromise: getDownloadedInbound,
+        wmCache,
+      });
+      reportLines.push(await publishPostToChannel(ch, rawText, "telegram", inboundMedia, chWmBuffer));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "خطای غیرمنتظره هنگام ارسال";
+      reportLines.push(`❌ <b>${escapeHtml(ch.name)}</b>: ${escapeHtml(detail.slice(0, 140))}`);
+    }
   }
 
   // 3. Report summary
-  const badgeLine = routingBadge ? `🎯 ${escapeHtml(routingBadge)}\n` : "";
+  const badgeLine = routingBadge
+    ? `🎯 ${escapeHtml(routingBadge)}${targets.length > 1 ? ` · ${targets.length} کانال هم‌زمان` : ""}\n`
+    : targets.length > 1
+      ? `🎯 ارسال هم‌زمان به ${targets.length} کانال\n`
+      : "";
   await callTelegramApi("sendMessage", {
     chat_id: chatId,
     message_thread_id: threadId && threadId > 0 ? threadId : undefined,
@@ -3611,6 +3866,86 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       await callTelegramApi("answerCallbackQuery", { callback_query_id: cq.id });
     }
     if (!userId || !chatId) return;
+
+    if (data.startsWith("grpbnd:")) {
+      if (!(await isAuthorizedGroupSender(chatId, userId))) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          message_thread_id: cq.message?.message_thread_id && cq.message.message_thread_id > 0
+            ? cq.message.message_thread_id
+            : undefined,
+          text: "⛔ فقط ادمین‌های گروه یا مدیر ربات می‌توانند تاپیک را متصل کنند.",
+        });
+        return;
+      }
+      const parts = data.split(":");
+      const targetThreadId = Math.max(0, Number.parseInt(parts[1] || "0", 10) || 0);
+      const kind = parts[2] || "";
+      const val = parts.slice(3).join(":");
+      const chatTitle = cq.message?.chat?.title || `گروه ${chatId}`;
+      const rawTopicTitle =
+        cq.message?.reply_to_message?.forum_topic_created?.name ||
+        (targetThreadId > 0 ? `تاپیک #${targetThreadId}` : "گفت‌وگوی عمومی گروه");
+
+      let targetType: ForumTopicTargetType = "group";
+      let groupName = "";
+      let targetChannelId: string | undefined;
+      let summaryTarget = "";
+
+      if (kind === "rep") {
+        targetType = "reports";
+        groupName = "گزارشات ربات";
+        summaryTarget = "🩺 گزارشات و باگ‌های ربات";
+      } else if (kind === "ci") {
+        const chIdx = Number.parseInt(val, 10);
+        const ch = Number.isInteger(chIdx) ? runtimeConfig.channels[chIdx] : undefined;
+        if (!ch) {
+          await callTelegramApi("sendMessage", {
+            chat_id: chatId,
+            message_thread_id: targetThreadId > 0 ? targetThreadId : undefined,
+            text: "⚠️ کانال انتخاب‌شده دیگر در لیست کانال‌ها موجود نیست.",
+          });
+          return;
+        }
+        targetType = "channel";
+        groupName = ch.name.slice(0, 40);
+        targetChannelId = ch.id;
+        summaryTarget = `📣 کانال مستقیم «${ch.name}»`;
+      } else if (kind === "gi") {
+        const gIdx = Number.parseInt(val, 10);
+        const known = getKnownQuickBindGroups();
+        const pickedGrp = Number.isInteger(gIdx) ? known[gIdx] : undefined;
+        if (!pickedGrp) return;
+        targetType = "group";
+        groupName = pickedGrp;
+        const cnt = getChannelsForGroup(runtimeConfig.channels, groupName).length;
+        summaryTarget = `🏷 دسته «${groupName}» (${cnt} کانال متصل)`;
+      }
+
+      if (!groupName) return;
+      const filtered = getForumTopicBindings().filter(
+        (b) => !(String(b.chatId) === String(chatId) && Number(b.threadId || 0) === targetThreadId)
+      );
+      const nextBinding: ForumTopicBinding = {
+        id: `ft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        chatId: String(chatId),
+        chatTitle: chatTitle.slice(0, 100),
+        threadId: targetThreadId,
+        topicTitle: rawTopicTitle.slice(0, 80),
+        groupName,
+        targetType,
+        ...(targetChannelId ? { targetChannelId } : {}),
+      };
+      runtimeConfig.topicForumBindings = sanitizeForumBindings([...filtered, nextBinding]);
+      persistRuntimeConfig();
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        message_thread_id: targetThreadId > 0 ? targetThreadId : undefined,
+        text: `✅ این تاپیک (${escapeHtml(rawTopicTitle)}) به <b>${escapeHtml(summaryTarget)}</b> متصل شد! از الان هر خبر یا رسانه‌ای اینجا بفرستید خودکار منتشر می‌شود.`,
+        parse_mode: "HTML",
+      });
+      return;
+    }
 
     const isAdmin = isAuthorizedTelegramAdmin(userId);
     const session: TelegramUserSession = sessions.get(userId) ?? {
@@ -4734,21 +5069,42 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
   }
 
   const msg = update.message;
-  const userId = msg?.from?.id;
+  const userId = msg?.from?.id ?? 0;
   const chatId = msg?.chat?.id;
   const chatType = msg?.chat?.type;
   const threadId = msg?.message_thread_id ?? 0;
   const text = (msg?.text || msg?.caption || "").trim();
   const inboundMedia = extractInboundMedia(msg);
   const hasAttachment = Boolean(inboundMedia);
-  if (!userId || !chatId || (!text && !hasAttachment)) return;
+  if (!chatId || (!userId && !msg?.sender_chat?.id) || (!text && !hasAttachment)) return;
 
-  const username = msg.from?.username || String(userId);
+  // Never process messages generated by bots (except Telegram's Anonymous Admin / Channel_Bot proxies)
+  const ownBotUsername = (runtimeConfig.botUsername || "").replace(/^@/, "").toLowerCase();
+  if (
+    msg?.from?.is_bot &&
+    userId !== 1087968824 &&
+    userId !== 136817688 &&
+    (!ownBotUsername || (msg.from.username || "").toLowerCase() === ownBotUsername || !msg.sender_chat)
+  ) {
+    return;
+  }
+
+  const username = msg?.from?.username || msg?.sender_chat?.username || String(userId || chatId);
 
   // Telegram Groups / Supergroups (including Forum Topics)
   if (chatType === "group" || chatType === "supergroup") {
+    const incomingTopicTitle =
+      msg?.reply_to_message?.forum_topic_created?.name || msg?.forum_topic_created?.name;
+
     if (/^\/setupgroup(?:@\w+)?(?:\s|$)/i.test(text)) {
-      if (!(await isAuthorizedGroupSender(chatId, userId))) {
+      if (!(await isAuthorizedGroupSender(chatId, userId, msg))) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          message_thread_id: threadId > 0 ? threadId : undefined,
+          reply_to_message_id: msg?.message_id,
+          allow_sending_without_reply: true,
+          text: "⛔ اجرای دستور /setupgroup فقط برای ادمین‌های گروه یا مدیر ربات مجاز است.",
+        });
         return;
       }
       const res = await setupGroupForumTopics({ targetChatId: chatId, onlyMissing: true });
@@ -4760,7 +5116,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
         await callTelegramApi("sendMessage", {
           chat_id: chatId,
           message_thread_id: threadId > 0 ? threadId : undefined,
-          reply_to_message_id: msg.message_id,
+          reply_to_message_id: msg?.message_id,
           allow_sending_without_reply: true,
           text: `⚠️ ${escapeHtml(res.error || "راه‌اندازی ناموفق بود.")}${stepsText}`,
           parse_mode: "HTML",
@@ -4770,7 +5126,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       await callTelegramApi("sendMessage", {
         chat_id: chatId,
         message_thread_id: threadId > 0 ? threadId : undefined,
-        reply_to_message_id: msg.message_id,
+        reply_to_message_id: msg?.message_id,
         allow_sending_without_reply: true,
         text: [
           `🎉 <b>راه‌اندازی خودکار تاپیک‌های گروه «${escapeHtml(res.chatTitle || "")}» انجام شد!</b>`,
@@ -4784,19 +5140,26 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     }
 
     if (/^\/status(?:@\w+)?(?:\s|$)/i.test(text)) {
-      if (!(await isAuthorizedGroupSender(chatId, userId))) return;
+      if (!(await isAuthorizedGroupSender(chatId, userId, msg))) return;
       await sendBotDiagnosticsStatus(chatId, threadId > 0 ? threadId : undefined);
       return;
     }
 
     const bindMatch = /^\/bindtopic(?:@\w+)?(?:\s+([\s\S]+))?$/i.exec(text);
     if (bindMatch) {
-      if (!(await isAuthorizedGroupSender(chatId, userId))) {
+      if (!(await isAuthorizedGroupSender(chatId, userId, msg))) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          message_thread_id: threadId > 0 ? threadId : undefined,
+          reply_to_message_id: msg?.message_id,
+          allow_sending_without_reply: true,
+          text: "⛔ اتصال تاپیک فقط توسط ادمین گروه یا مدیر ربات امکان‌پذیر است.",
+        });
         return;
       }
-      const groupName = normalizeTopicGroupName(bindMatch[1] || "");
+      const rawArg = (bindMatch[1] || "").trim();
       const groups = collectChannelGroups(runtimeConfig.channels);
-      if (!groupName) {
+      if (!rawArg) {
         const existingHint =
           groups.length > 0
             ? groups.map((g) => `• <code>/bindtopic ${escapeHtml(g.name)}</code> (${g.count} کانال)`).join("\n")
@@ -4804,23 +5167,45 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
         await callTelegramApi("sendMessage", {
           chat_id: chatId,
           message_thread_id: threadId > 0 ? threadId : undefined,
-          reply_to_message_id: msg.message_id,
+          reply_to_message_id: msg?.message_id,
           allow_sending_without_reply: true,
-          text: `🔗 <b>اتصال این تاپیک به دسته موضوعی</b>\n\nنام دسته را بعد از دستور بنویسید:\n${existingHint}`,
+          text: `🔗 <b>اتصال این تاپیک به دسته، کانال مستقیم یا گزارشات</b>\n\nروی یکی از دکمه‌های زیر بزنید یا دستور را تایپ کنید:\n${existingHint}\n• یا برای اتصال به یک کانال مشخص: <code>/bindtopic @channel</code>`,
           parse_mode: "HTML",
+          reply_markup: { inline_keyboard: buildQuickGroupBindKeyboard(threadId) },
         });
         return;
       }
 
       const topicTitle =
-        msg.reply_to_message?.forum_topic_created?.name ||
-        msg.forum_topic_created?.name ||
-        (threadId > 0 ? `تاپیک #${threadId}` : "گفت‌وگوی عمومی گروه");
-      const chatTitle = msg.chat?.title || `گروه ${chatId}`;
+        incomingTopicTitle || (threadId > 0 ? `تاپیک #${threadId}` : "گفت‌وگوی عمومی گروه");
+      const chatTitle = msg?.chat?.title || `گروه ${chatId}`;
       const existingList = getForumTopicBindings();
       const filtered = existingList.filter(
-        (b) => !(String(b.chatId) === String(chatId) && Number(b.threadId) === Number(threadId))
+        (b) => !(String(b.chatId) === String(chatId) && Number(b.threadId || 0) === Number(threadId))
       );
+
+      let targetType: ForumTopicTargetType = "group";
+      let targetChannelId: string | undefined;
+      let groupName = normalizeTopicGroupName(rawArg);
+
+      if (/^(reports|گزارش|گزارشات|گزارشات ربات)$/i.test(rawArg)) {
+        targetType = "reports";
+        groupName = "گزارشات ربات";
+      } else {
+        const directCh = runtimeConfig.channels.find(
+          (ch) =>
+            ch.chatId.trim().toLowerCase() === rawArg.toLowerCase() ||
+            ch.name.trim().toLowerCase() === rawArg.toLowerCase()
+        );
+        if (directCh) {
+          targetType = "channel";
+          targetChannelId = directCh.id;
+          groupName = directCh.name.slice(0, 40);
+        }
+      }
+
+      if (!groupName) return;
+
       const nextBinding: ForumTopicBinding = {
         id: `ft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
         chatId: String(chatId),
@@ -4828,52 +5213,62 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
         threadId,
         topicTitle: topicTitle.slice(0, 80),
         groupName,
-        targetType: "group",
+        targetType,
+        ...(targetChannelId ? { targetChannelId } : {}),
       };
-      runtimeConfig.topicForumBindings = [...filtered, nextBinding].slice(0, 80);
+      runtimeConfig.topicForumBindings = sanitizeForumBindings([...filtered, nextBinding]);
       persistRuntimeConfig();
 
-      const matchedChannels = getChannelsForGroup(runtimeConfig.channels, groupName);
+      const matchedChannels =
+        targetType === "reports"
+          ? []
+          : targetType === "channel" && targetChannelId
+            ? runtimeConfig.channels.filter((c) => c.id === targetChannelId)
+            : getChannelsForGroup(runtimeConfig.channels, groupName);
+
       recordRuntimeEvent({
         telegramUserId: userId,
         username,
         kind: "command",
-        summary: `اتصال تاپیک ${topicTitle} به گروه ${groupName}`,
+        summary: `اتصال تاپیک ${topicTitle} به ${groupName}`,
       });
       await callTelegramApi("sendMessage", {
         chat_id: chatId,
         message_thread_id: threadId > 0 ? threadId : undefined,
-        reply_to_message_id: msg.message_id,
+        reply_to_message_id: msg?.message_id,
         allow_sending_without_reply: true,
-        text: [
-          `✅ <b>این تاپیک با موفقیت به دسته «${escapeHtml(groupName)}» متصل شد!</b>`,
-          "",
-          `• نام گروه: <b>${escapeHtml(chatTitle)}</b>`,
-          `• تاپیک: <b>${escapeHtml(topicTitle)}</b>`,
-          `• کانال‌های مقصد متصل به این دسته: <b>${matchedChannels.length}</b> کانال`,
-          matchedChannels.length > 0
-            ? matchedChannels.map((c) => `  ↳ 📡 ${escapeHtml(c.name)}`).join("\n")
-            : "⚠️ هنوز کانالی عضو دسته «" + escapeHtml(groupName) + "» نیست؛ در ربات (/channels) یا پنل وب کانال‌ها را به این دسته اضافه کنید.",
-          "",
-          "از این لحظه هر خبر، عکس یا ویدیویی که ادمین در این تاپیک بفرستد/فوروارد کند، پس از پاکسازی و درج امضا و واترمارک، مستقیم در همه کانال‌های این دسته منتشر می‌شود.",
-        ].join("\n"),
+        text:
+          targetType === "reports"
+            ? `✅ این تاپیک (${escapeHtml(topicTitle)}) به <b>🩺 گزارشات و باگ‌های ربات</b> متصل شد.`
+            : [
+                `✅ <b>این تاپیک با موفقیت به ${targetType === "channel" ? "کانال" : "دسته"} «${escapeHtml(groupName)}» متصل شد!</b>`,
+                "",
+                `• نام گروه: <b>${escapeHtml(chatTitle)}</b>`,
+                `• تاپیک: <b>${escapeHtml(topicTitle)}</b> (#${threadId})`,
+                `• کانال‌های مقصد متصل: <b>${matchedChannels.length}</b> کانال`,
+                matchedChannels.length > 0
+                  ? matchedChannels.map((c) => `  ↳ 📡 ${escapeHtml(c.name)}`).join("\n")
+                  : "⚠️ هنوز کانالی عضو دسته «" + escapeHtml(groupName) + "» نیست؛ در ربات (/channels) یا پنل وب کانال‌ها را به این دسته اضافه کنید.",
+                "",
+                "از این لحظه هر خبر، عکس یا ویدیویی که ادمین در این تاپیک بفرستد/فوروارد کند، پس از پاکسازی و درج امضا و واترمارک، مستقیم در کانال‌های متصل منتشر می‌شود.",
+              ].join("\n"),
         parse_mode: "HTML",
       });
       return;
     }
 
     if (/^\/unbindtopic(?:@\w+)?(?:\s|$)/i.test(text)) {
-      if (!(await isAuthorizedGroupSender(chatId, userId))) return;
+      if (!(await isAuthorizedGroupSender(chatId, userId, msg))) return;
       const before = getForumTopicBindings();
       const after = before.filter(
-        (b) => !(String(b.chatId) === String(chatId) && Number(b.threadId) === Number(threadId))
+        (b) => !(String(b.chatId) === String(chatId) && Number(b.threadId || 0) === Number(threadId))
       );
       runtimeConfig.topicForumBindings = after;
       persistRuntimeConfig();
       await callTelegramApi("sendMessage", {
         chat_id: chatId,
         message_thread_id: threadId > 0 ? threadId : undefined,
-        reply_to_message_id: msg.message_id,
+        reply_to_message_id: msg?.message_id,
         allow_sending_without_reply: true,
         text:
           before.length !== after.length
@@ -4884,7 +5279,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     }
 
     if (/^\/topics(?:@\w+)?(?:\s|$)/i.test(text)) {
-      if (!(await isAuthorizedGroupSender(chatId, userId))) return;
+      if (!(await isAuthorizedGroupSender(chatId, userId, msg))) return;
       await sendForumTopicsOverview(chatId, threadId > 0 ? threadId : undefined);
       return;
     }
@@ -4893,50 +5288,110 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       await callTelegramApi("sendMessage", {
         chat_id: chatId,
         message_thread_id: threadId > 0 ? threadId : undefined,
-        reply_to_message_id: msg.message_id,
+        reply_to_message_id: msg?.message_id,
         allow_sending_without_reply: true,
-        text: `🪪 شناسه تلگرام شما: <code>${userId}</code> · شناسه این گروه: <code>${chatId}</code>`,
+        text: `🪪 شناسه تلگرام شما: <code>${userId}</code> · شناسه این گروه: <code>${chatId}</code>${threadId > 0 ? ` · تاپیک: <code>#${threadId}</code>` : ""}`,
         parse_mode: "HTML",
       });
       return;
     }
 
-    // Ignore commands not meant for forum routing
+    // Ignore unknown slash commands in groups
     if (text.startsWith("/")) return;
 
-    // Check if this chatId + threadId is bound to a topic group / direct channel / reports topic
+    // Check if this chatId + threadId (or topicTitle) is bound to a topic group / direct channel / reports topic
     const forumMatch = matchTopicRouting({
       rawText: text,
       channels: runtimeConfig.channels,
       forumBindings: getForumTopicBindings(),
       chatId,
       threadId,
+      topicTitle: incomingTopicTitle,
     });
+
     if (forumMatch.source !== "forum_topic") {
+      if (!(await isAuthorizedGroupSender(chatId, userId, msg))) {
+        return;
+      }
+
+      // Allow explicit #group or !group tags even inside an unbound topic or General chat
+      const explicitMatch = matchTopicRouting({
+        rawText: text,
+        channels: runtimeConfig.channels,
+      });
+      if (explicitMatch.source === "explicit_tag" && explicitMatch.channels.length > 0) {
+        recordRuntimeEvent({
+          telegramUserId: userId,
+          username,
+          kind: "message",
+          summary: `انتشار با تگ موضوعی (${explicitMatch.matchedGroups.join("، ")}) در گروه به ${explicitMatch.channels.length} کانال`,
+        });
+        await executePreviewAndPublishPipeline({
+          chatId,
+          replyToMessageId: msg?.message_id || Date.now(),
+          threadId: threadId > 0 ? threadId : undefined,
+          rawText: explicitMatch.cleanedText,
+          inboundMedia,
+          targets: explicitMatch.channels,
+          routingBadge: `تگ موضوعی در گروه (${explicitMatch.matchedGroups.join("، ")})`,
+        });
+        return;
+      }
+
+      // Never silently ignore messages posted in a forum topic or a bound publishing group
+      const isKnownPublishingGroup =
+        Boolean(msg?.chat?.is_forum) ||
+        getForumTopicBindings().some((b) => String(b.chatId).trim() === String(chatId).trim());
+      if (isKnownPublishingGroup) {
+        const isTopicThread = threadId > 1 || Boolean(msg?.is_topic_message);
+        const promptKey = `${chatId}:${threadId}`;
+        const now = Date.now();
+        const lastPrompt = unboundTopicPromptCooldowns.get(promptKey) ?? 0;
+        if (isTopicThread || now - lastPrompt > 120_000) {
+          unboundTopicPromptCooldowns.set(promptKey, now);
+          await callTelegramApi("sendMessage", {
+            chat_id: chatId,
+            message_thread_id: threadId > 0 ? threadId : undefined,
+            reply_to_message_id: msg?.message_id,
+            allow_sending_without_reply: true,
+            text: [
+              `ℹ️ <b>این بخش (${escapeHtml(incomingTopicTitle || (threadId > 0 ? `تاپیک #${threadId}` : "گفت‌وگوی عمومی"))}) هنوز به هیچ کانال یا دسته‌ای متصل نیست.</b>`,
+              "• برای انتشار سریع بدون اتصال، هشتگ دسته (مثل <code>#سیاسی</code>) را در متن بگذارید؛",
+              "• یا همین الان با یکی از دکمه‌های زیر این تاپیک را برای همیشه متصل کنید:",
+            ].join("\n"),
+            parse_mode: "HTML",
+            reply_markup: { inline_keyboard: buildQuickGroupBindKeyboard(threadId) },
+          });
+        }
+      }
       return;
     }
+
     if (forumMatch.forumBinding?.targetType === "reports") {
-      if (await isAuthorizedGroupSender(chatId, userId)) {
+      if (await isAuthorizedGroupSender(chatId, userId, msg)) {
         await callTelegramApi("sendMessage", {
           chat_id: chatId,
           message_thread_id: threadId > 0 ? threadId : undefined,
-          reply_to_message_id: msg.message_id,
+          reply_to_message_id: msg?.message_id,
           allow_sending_without_reply: true,
           text: "🩺 این تاپیک مخصوص گزارش خودکار باگ‌ها و خطاهای ربات است و به کانال‌ها ارسال نمی‌شود. برای مشاهده وضعیت زنده دستور /status را ارسال کنید.",
         });
       }
       return;
     }
-    if (!(await isAuthorizedGroupSender(chatId, userId))) {
+    if (!(await isAuthorizedGroupSender(chatId, userId, msg))) {
       return;
     }
     if (forumMatch.channels.length === 0) {
       await callTelegramApi("sendMessage", {
         chat_id: chatId,
         message_thread_id: threadId > 0 ? threadId : undefined,
-        reply_to_message_id: msg.message_id,
+        reply_to_message_id: msg?.message_id,
         allow_sending_without_reply: true,
-        text: `⚠️ این تاپیک به «<b>${escapeHtml(forumMatch.matchedGroups[0])}</b>» متصل است، اما هیچ کانالی در آن یافت نشد.`,
+        text:
+          forumMatch.forumBinding?.targetType === "channel"
+            ? `⚠️ کانال متصل به این تاپیک («<b>${escapeHtml(forumMatch.matchedGroups[0])}</b>») در لیست کانال‌های فعال یافت نشد. از پنل وب اتصال تاپیک را ویرایش کنید.`
+            : `⚠️ این تاپیک به دسته «<b>${escapeHtml(forumMatch.matchedGroups[0])}</b>» متصل است، اما هیچ کانالی عضو این دسته نیست. در پنل وب ← «کانال‌ها» ← «دسته‌بندی موضوعی»، حداقل یک کانال را عضو «${escapeHtml(forumMatch.matchedGroups[0])}» کنید.`,
         parse_mode: "HTML",
       });
       return;
@@ -4951,7 +5406,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
 
     await executePreviewAndPublishPipeline({
       chatId,
-      replyToMessageId: msg.message_id || Date.now(),
+      replyToMessageId: msg?.message_id || Date.now(),
       threadId: threadId > 0 ? threadId : undefined,
       rawText: text,
       inboundMedia,

@@ -85,6 +85,8 @@ export interface PublishedPostDoc {
   status: "DRAFT" | "PUBLISHED" | "EDITED" | "DELETED" | "FAILED";
   telegramMessageId: number;
   errorMessage: string;
+  mediaType?: "" | "photo" | "video";
+  mediaUrl?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -679,6 +681,13 @@ export async function createWorkspacePost(
 ): Promise<PublishedPostDoc> {
   const id = makeDocId("post");
   const path = `workspaces/${input.workspaceId}/posts/${id}`;
+  const mediaType =
+    input.mediaType === "photo" || input.mediaType === "video" ? input.mediaType : "";
+  const mediaUrl =
+    typeof input.mediaUrl === "string" &&
+    (input.mediaUrl.startsWith("https://") || input.mediaUrl.startsWith("/api/media/"))
+      ? input.mediaUrl.trim().slice(0, 2000)
+      : "";
   const clean = {
     workspaceId: input.workspaceId,
     ownerId: input.ownerId,
@@ -690,12 +699,14 @@ export async function createWorkspacePost(
     status: input.status,
     telegramMessageId: Math.max(0, Math.floor(input.telegramMessageId || 0)),
     errorMessage: input.errorMessage.slice(0, 300),
+    mediaType,
+    mediaUrl,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
   try {
     await setDoc(doc(db, "workspaces", input.workspaceId, "posts", id), clean);
-    return { id, ...input };
+    return { id, ...input, mediaType, mediaUrl };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -704,16 +715,30 @@ export async function createWorkspacePost(
 export async function updateWorkspacePost(
   workspaceId: string,
   postId: string,
-  patch: Partial<Pick<PublishedPostDoc, "rawText" | "formattedText" | "status" | "telegramMessageId" | "errorMessage">>
+  patch: Partial<
+    Pick<
+      PublishedPostDoc,
+      "rawText" | "formattedText" | "status" | "telegramMessageId" | "errorMessage" | "mediaType" | "mediaUrl"
+    >
+  >
 ): Promise<void> {
   const path = `workspaces/${workspaceId}/posts/${postId}`;
   try {
+    const cleanMediaUrl =
+      patch.mediaUrl === ""
+        ? ""
+        : typeof patch.mediaUrl === "string" &&
+            (patch.mediaUrl.startsWith("https://") || patch.mediaUrl.startsWith("/api/media/"))
+          ? patch.mediaUrl.trim().slice(0, 2000)
+          : undefined;
     await updateDoc(doc(db, "workspaces", workspaceId, "posts", postId), {
       ...(patch.rawText !== undefined ? { rawText: patch.rawText.slice(0, 4096) } : {}),
       ...(patch.formattedText !== undefined ? { formattedText: patch.formattedText.slice(0, 4096) } : {}),
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.telegramMessageId !== undefined ? { telegramMessageId: patch.telegramMessageId } : {}),
       ...(patch.errorMessage !== undefined ? { errorMessage: patch.errorMessage.slice(0, 300) } : {}),
+      ...(patch.mediaType !== undefined ? { mediaType: patch.mediaType } : {}),
+      ...(cleanMediaUrl !== undefined ? { mediaUrl: cleanMediaUrl } : {}),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

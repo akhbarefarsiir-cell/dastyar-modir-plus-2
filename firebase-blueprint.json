@@ -340,6 +340,14 @@
           "type": "string",
           "maxLength": 300
         },
+        "mediaType": {
+          "type": "string",
+          "enum": ["", "photo", "video"]
+        },
+        "mediaUrl": {
+          "type": "string",
+          "maxLength": 2000
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

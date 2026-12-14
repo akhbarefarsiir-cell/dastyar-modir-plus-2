@@ -34,6 +34,7 @@ import {
   deleteScheduledJob,
   dispatchDomesticRelays,
   dispatchSocialRelays,
+  editTelegramMessageMedia,
   getForumTopicBindings,
   getPollingStatus,
   getRelayCredentialsSummary,
@@ -47,13 +48,17 @@ import {
   getWebhookSecretInfo,
   getWebhookUrlInfo,
   isAuthProtectedPreviewUrl,
+  isStoredMediaPath,
   listScheduledJobs,
   notifyReportsTopics,
+  readStoredMediaFile,
   recordRuntimePublication,
   resetRuntimeConfig,
+  resolvePostMediaFromRef,
   resolveWebhookEndpointUrl,
   resolveWebhookSecret,
   runScheduledJobNow,
+  savePostMediaBuffer,
   sendTelegramMediaPost,
   setRelayCredentials,
   setRuntimeConfig,
@@ -65,6 +70,7 @@ import {
   testDomesticRelayConnection,
   testSocialConnection,
   toggleScheduledJob,
+  updateForumTopicBindings,
   type MediaBufferAttachment,
   type OutboundInlineButton,
   type ReportRangeKey,
@@ -214,6 +220,7 @@ studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
     webhookSecretConfigured: webhookSecretInfo.source !== "none",
     webhookSecretSource: webhookSecretInfo.source,
     channelsCount: getRuntimeConfig().channels.length,
+    forumBindingsCount: getForumTopicBindings().length,
     polling: getPollingStatus(),
     relaysConfigured: {
       rubika: getRelayTokenConfigured("rubika"),
@@ -568,7 +575,8 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
       mediaData
     );
     const validHttpsUrl = safeExternalUrl(mediaData) !== null;
-    if (!validDataUrl && !validHttpsUrl) {
+    const validLocalRef = isStoredMediaPath(mediaData);
+    if (!validDataUrl && !validHttpsUrl && !validLocalRef) {
       res.status(422).json({
         ok: false,
         error: "فرمت فایل یا نشانی رسانه معتبر نیست (فرمت‌های مجاز: JPG, PNG, WebP, GIF, MP4).",
@@ -612,31 +620,53 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
   );
 
   let outboundMediaBuffer: MediaBufferAttachment | undefined;
-  if (hasMedia && mediaType && (shouldApplyServerWatermark || hasEnabledRelays)) {
-    const resolvedInput = mediaData.startsWith("data:")
-      ? decodeDataUrlBuffer(mediaData)
-      : await resolveMediaBuffer(mediaData);
-    if (resolvedInput) {
-      if (shouldApplyServerWatermark && watermarkCfg) {
-        const wmResult = await applyChannelWatermarkToMedia({
-          input: resolvedInput,
-          mediaKind: mediaType,
-          watermark: watermarkCfg,
-          seed: Number.isFinite(Number(req.body?.watermarkSeed))
-            ? Number(req.body.watermarkSeed)
-            : Date.now(),
-        });
-        outboundMediaBuffer = {
-          buffer: wmResult.buffer,
-          filename: `dastyar-media.${wmResult.ext}`,
-          mime: wmResult.mime,
-        };
-      } else {
-        outboundMediaBuffer = {
-          buffer: resolvedInput.buffer,
-          filename: `dastyar-media.${resolvedInput.ext}`,
-          mime: resolvedInput.mime,
-        };
+  let storedMediaUrl = "";
+  if (hasMedia && mediaType) {
+    if (isStoredMediaPath(mediaData)) {
+      storedMediaUrl = mediaData;
+    } else if (safeExternalUrl(mediaData)) {
+      storedMediaUrl = safeExternalUrl(mediaData)!;
+    }
+
+    const needResolve =
+      shouldApplyServerWatermark ||
+      hasEnabledRelays ||
+      isStoredMediaPath(mediaData) ||
+      mediaData.startsWith("data:");
+    if (needResolve) {
+      const resolvedInput = await resolvePostMediaFromRef(mediaData);
+      if (resolvedInput) {
+        if (shouldApplyServerWatermark && watermarkCfg) {
+          const wmResult = await applyChannelWatermarkToMedia({
+            input: resolvedInput,
+            mediaKind: mediaType,
+            watermark: watermarkCfg,
+            seed: Number.isFinite(Number(req.body?.watermarkSeed))
+              ? Number(req.body?.watermarkSeed)
+              : Date.now(),
+          });
+          outboundMediaBuffer = {
+            buffer: wmResult.buffer,
+            filename: `dastyar-media.${wmResult.ext}`,
+            mime: wmResult.mime,
+          };
+          if (!storedMediaUrl || wmResult.applied) {
+            storedMediaUrl = savePostMediaBuffer({
+              buffer: wmResult.buffer,
+              ext: wmResult.ext,
+              mime: wmResult.mime,
+            });
+          }
+        } else {
+          outboundMediaBuffer = {
+            buffer: resolvedInput.buffer,
+            filename: `dastyar-media.${resolvedInput.ext}`,
+            mime: resolvedInput.mime,
+          };
+          if (!storedMediaUrl) {
+            storedMediaUrl = savePostMediaBuffer(resolvedInput);
+          }
+        }
       }
     }
   }
@@ -754,6 +784,8 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
     ok: true,
     messageId: result.result.message_id,
     chatLabel,
+    mediaType: hasMedia ? mediaType : "",
+    mediaUrl: hasMedia ? storedMediaUrl : "",
     sentAt: new Date().toISOString(),
     relays: relayResults,
   });
@@ -790,7 +822,8 @@ studioRouter.post("/telegram/publish-batch", requireFirebaseAuth, async (req: Fi
       mediaData
     );
     const validHttpsUrl = safeExternalUrl(mediaData) !== null;
-    if (!validDataUrl && !validHttpsUrl) {
+    const validLocalRef = isStoredMediaPath(mediaData);
+    if (!validDataUrl && !validHttpsUrl && !validLocalRef) {
       res.status(422).json({
         ok: false,
         error: "فرمت فایل یا نشانی رسانه معتبر نیست (فرمت‌های مجاز: JPG, PNG, WebP, GIF, MP4).",
@@ -854,6 +887,7 @@ studioRouter.post("/telegram/publish-batch", requireFirebaseAuth, async (req: Fi
     ? Number(req.body?.watermarkSeed)
     : Date.now();
   const batchMediaUrl = hasMedia ? safeExternalUrl(mediaData) ?? undefined : undefined;
+  let storedBatchMediaUrl = batchMediaUrl || (isStoredMediaPath(mediaData) ? mediaData : "");
 
   let resolvedInput: Awaited<ReturnType<typeof resolveMediaBuffer>> = null;
   if (hasMedia && mediaType) {
@@ -875,10 +909,11 @@ studioRouter.post("/telegram/publish-batch", requireFirebaseAuth, async (req: Fi
       );
       return needsWm || hasRelays;
     });
-    if (anyNeedsBuffer) {
-      resolvedInput = mediaData.startsWith("data:")
-        ? decodeDataUrlBuffer(mediaData)
-        : await resolveMediaBuffer(mediaData);
+    if (anyNeedsBuffer || mediaData.startsWith("data:") || isStoredMediaPath(mediaData)) {
+      resolvedInput = await resolvePostMediaFromRef(mediaData);
+      if (resolvedInput && !storedBatchMediaUrl) {
+        storedBatchMediaUrl = savePostMediaBuffer(resolvedInput);
+      }
     }
   }
 
@@ -1053,24 +1088,246 @@ studioRouter.post("/telegram/publish-batch", requireFirebaseAuth, async (req: Fi
   }
 
   const anySucceeded = results.some((r) => r.ok);
-  res.status(anySucceeded ? 200 : 502).json({ ok: anySucceeded, results });
+  res.status(anySucceeded ? 200 : 502).json({
+    ok: anySucceeded,
+    mediaType: hasMedia ? mediaType : "",
+    mediaUrl: hasMedia ? storedBatchMediaUrl : "",
+    results,
+  });
 });
 
-// Edit an already-published Telegram message
+// Upload post media for drafts/schedules and serve saved preview files safely
+studioRouter.post("/media/upload", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
+  const rawMediaType = req.body?.mediaType;
+  const mediaType =
+    rawMediaType === "photo" || rawMediaType === "video" ? rawMediaType : undefined;
+  const mediaData = typeof req.body?.mediaData === "string" ? req.body.mediaData.trim() : "";
+  if (!mediaType || !mediaData) {
+    res.status(422).json({ ok: false, error: "فایل یا نشانی رسانه معتبر نیست." });
+    return;
+  }
+  const external = safeExternalUrl(mediaData);
+  if (external) {
+    res.json({ ok: true, mediaType, mediaUrl: external });
+    return;
+  }
+  if (isStoredMediaPath(mediaData)) {
+    res.json({ ok: true, mediaType, mediaUrl: mediaData });
+    return;
+  }
+  const decoded = decodeDataUrlBuffer(mediaData);
+  if (!decoded) {
+    res.status(422).json({ ok: false, error: "فرمت فایل رسانه پشتیبانی نمی‌شود." });
+    return;
+  }
+  const mediaUrl = savePostMediaBuffer(decoded);
+  res.json({ ok: true, mediaType, mediaUrl });
+});
+
+studioRouter.get("/media/:filename", (req: Request, res: Response) => {
+  const filename = String(req.params.filename || "").trim();
+  const file = readStoredMediaFile(filename);
+  if (!file) {
+    res.status(404).end();
+    return;
+  }
+  res.setHeader("Content-Type", file.mime);
+  res.setHeader("Cache-Control", "private, max-age=3600");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.send(file.buffer);
+});
+
+// Edit an already-published Telegram message (text, caption, or photo/video media)
 studioRouter.post("/telegram/edit-message", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
   const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
   const messageId = Number(req.body?.messageId);
   const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  const prevTypeRaw = req.body?.previousMediaType;
+  const previousMediaType: "photo" | "video" | null =
+    prevTypeRaw === "photo" || prevTypeRaw === "video" ? prevTypeRaw : null;
+  const nextTypeRaw = req.body?.mediaType;
+  const nextMediaType: "photo" | "video" | null =
+    nextTypeRaw === "photo" || nextTypeRaw === "video" ? nextTypeRaw : null;
+  const nextMediaData = typeof req.body?.mediaData === "string" ? req.body.mediaData.trim() : "";
+  const mediaChanged = req.body?.mediaChanged === true;
+  const removeMedia = req.body?.removeMedia === true;
+  const mediaPosition: MediaPosition = req.body?.mediaPosition === "bottom" ? "bottom" : "top";
 
   if (!isValidTelegramChatId(chatId) || !Number.isInteger(messageId) || messageId <= 0) {
     res.status(422).json({ ok: false, error: "شناسه چت یا شماره پیام نامعتبر است." });
     return;
   }
-  if (!text || text.length > 4096) {
+
+  const hasNewMedia = mediaChanged && !removeMedia && Boolean(nextMediaType && nextMediaData);
+  const finalHasMedia = hasNewMedia || (!removeMedia && Boolean(previousMediaType));
+
+  if (finalHasMedia) {
+    if (text.length > 1024 && !hasNewMedia) {
+      res.status(422).json({
+        ok: false,
+        error: "کپشن پیام عکس یا ویدیو در تلگرام حداکثر ۱۰۲۴ کاراکتر است.",
+      });
+      return;
+    }
+    if (text.length > 4096) {
+      res.status(422).json({ ok: false, error: "متن پیام نمی‌تواند بیش از ۴۰۹۶ کاراکتر باشد." });
+      return;
+    }
+  } else if (!text || text.length > 4096) {
     res.status(422).json({ ok: false, error: "متن ویرایش‌شده باید بین ۱ تا ۴۰۹۶ کاراکتر باشد." });
     return;
   }
 
+  if (hasNewMedia && nextMediaData) {
+    const validDataUrl = /^data:(image\/(png|jpeg|jpg|webp|gif)|video\/(mp4|quicktime));base64,[A-Za-z0-9+/=]+$/i.test(
+      nextMediaData
+    );
+    const validHttpsUrl = safeExternalUrl(nextMediaData) !== null;
+    const validLocalRef = isStoredMediaPath(nextMediaData);
+    if (!validDataUrl && !validHttpsUrl && !validLocalRef) {
+      res.status(422).json({
+        ok: false,
+        error: "فرمت فایل یا نشانی رسانه معتبر نیست (فرمت‌های مجاز: JPG, PNG, WebP, GIF, MP4).",
+      });
+      return;
+    }
+  }
+
+  // Case 1: Explicitly removing media from a media post -> replace with a text message
+  if (removeMedia && previousMediaType) {
+    const sendText = await callTelegramApi<{ message_id: number }>("sendMessage", {
+      chat_id: chatId,
+      text,
+      parse_mode: "HTML",
+    });
+    if (!sendText.ok || !sendText.result) {
+      res.status(502).json({ ok: false, error: sendText.description || "بروزرسانی پیام ناموفق بود." });
+      return;
+    }
+    await callTelegramApi("deleteMessage", { chat_id: chatId, message_id: messageId }).catch(() => null);
+    res.json({
+      ok: true,
+      messageId: sendText.result.message_id,
+      mediaType: "",
+      mediaUrl: "",
+    });
+    return;
+  }
+
+  // Case 2: Replacing or attaching photo/video during edit
+  if (hasNewMedia && nextMediaType && nextMediaData) {
+    const runtime = getRuntimeConfig();
+    const matchedChannel =
+      typeof req.body?.channelId === "string"
+        ? runtime.channels.find((c) => c.id === req.body.channelId)
+        : undefined;
+    const watermarkCfg = matchedChannel?.watermark;
+    const shouldWm = Boolean(req.body?.applyWatermark && watermarkCfg?.enabled);
+
+    let outboundMediaBuffer: MediaBufferAttachment | undefined;
+    let storedMediaUrl = safeExternalUrl(nextMediaData) ?? (isStoredMediaPath(nextMediaData) ? nextMediaData : "");
+    const resolvedInput = await resolvePostMediaFromRef(nextMediaData);
+    if (resolvedInput) {
+      if (shouldWm && watermarkCfg) {
+        const wmResult = await applyChannelWatermarkToMedia({
+          input: resolvedInput,
+          mediaKind: nextMediaType,
+          watermark: watermarkCfg,
+          seed: Date.now(),
+        });
+        outboundMediaBuffer = {
+          buffer: wmResult.buffer,
+          filename: `dastyar-media.${wmResult.ext}`,
+          mime: wmResult.mime,
+        };
+        if (!storedMediaUrl || wmResult.applied) {
+          storedMediaUrl = savePostMediaBuffer({
+            buffer: wmResult.buffer,
+            ext: wmResult.ext,
+            mime: wmResult.mime,
+          });
+        }
+      } else {
+        outboundMediaBuffer = {
+          buffer: resolvedInput.buffer,
+          filename: `dastyar-media.${resolvedInput.ext}`,
+          mime: resolvedInput.mime,
+        };
+        if (!storedMediaUrl) {
+          storedMediaUrl = savePostMediaBuffer(resolvedInput);
+        }
+      }
+    }
+
+    if (previousMediaType && text.length <= 1024) {
+      const editMediaRes = await editTelegramMessageMedia({
+        chatId,
+        messageId,
+        mediaType: nextMediaType,
+        mediaSource: nextMediaData,
+        mediaBuffer: outboundMediaBuffer,
+        caption: text,
+        parseMode: "HTML",
+      });
+      if (editMediaRes.ok) {
+        res.json({
+          ok: true,
+          messageId,
+          mediaType: nextMediaType,
+          mediaUrl: storedMediaUrl,
+        });
+        return;
+      }
+    }
+
+    // Old post was text-only or Telegram cannot convert in-place: send replacement & delete old message
+    const replacement = await sendTelegramMediaPost({
+      chatId,
+      mediaType: nextMediaType,
+      mediaSource: nextMediaData,
+      mediaBuffer: outboundMediaBuffer,
+      caption: text,
+      parseMode: "HTML",
+      mediaPosition,
+    });
+    if (!replacement.ok || !replacement.result) {
+      res.status(502).json({
+        ok: false,
+        error: replacement.description || "بروزرسانی رسانه پیام در تلگرام ناموفق بود.",
+      });
+      return;
+    }
+    await callTelegramApi("deleteMessage", { chat_id: chatId, message_id: messageId }).catch(() => null);
+    res.json({
+      ok: true,
+      messageId: replacement.result.message_id,
+      mediaType: nextMediaType,
+      mediaUrl: storedMediaUrl,
+    });
+    return;
+  }
+
+  // Case 3: Keeping existing photo/video and updating caption only
+  if (previousMediaType && !removeMedia) {
+    const captionRes = await callTelegramApi("editMessageCaption", {
+      chat_id: chatId,
+      message_id: messageId,
+      caption: text,
+      parse_mode: "HTML",
+    });
+    if (!captionRes.ok) {
+      if (captionRes.description?.toLowerCase().includes("message is not modified")) {
+        res.json({ ok: true, messageId, mediaType: previousMediaType });
+        return;
+      }
+      res.status(502).json({ ok: false, error: captionRes.description });
+      return;
+    }
+    res.json({ ok: true, messageId, mediaType: previousMediaType });
+    return;
+  }
+
+  // Case 4: Text-only edit (with automatic fallback to editMessageCaption for legacy media posts)
   const result = await callTelegramApi("editMessageText", {
     chat_id: chatId,
     message_id: messageId,
@@ -1079,10 +1336,29 @@ studioRouter.post("/telegram/edit-message", requireFirebaseAuth, async (req: Fir
   });
 
   if (!result.ok) {
+    const desc = (result.description || "").toLowerCase();
+    if (desc.includes("message is not modified")) {
+      res.json({ ok: true, messageId });
+      return;
+    }
+    if (desc.includes("there is no text in the message to edit")) {
+      const capFallback = await callTelegramApi("editMessageCaption", {
+        chat_id: chatId,
+        message_id: messageId,
+        caption: text.slice(0, 1024),
+        parse_mode: "HTML",
+      });
+      if (capFallback.ok || capFallback.description?.toLowerCase().includes("message is not modified")) {
+        res.json({ ok: true, messageId });
+        return;
+      }
+      res.status(502).json({ ok: false, error: capFallback.description || result.description });
+      return;
+    }
     res.status(502).json({ ok: false, error: result.description });
     return;
   }
-  res.json({ ok: true });
+  res.json({ ok: true, messageId });
 });
 
 // Delete an already-published Telegram message
@@ -1133,7 +1409,7 @@ studioRouter.post("/scheduler/jobs", requireFirebaseAuth, (req: FirebaseAuthRequ
     const validDataUrl = /^data:(image\/(png|jpeg|jpg|webp|gif)|video\/(mp4|quicktime));base64,[A-Za-z0-9+/=]+$/i.test(
       mediaUrl
     );
-    if (!validDataUrl && safeExternalUrl(mediaUrl) === null) {
+    if (!validDataUrl && safeExternalUrl(mediaUrl) === null && !isStoredMediaPath(mediaUrl)) {
       res.status(422).json({ ok: false, error: "نشانی یا فرمت فایل رسانه معتبر نیست." });
       return;
     }
@@ -1245,6 +1521,15 @@ studioRouter.post("/bot-runtime/sync", requireFirebaseAdmin, async (req: Firebas
 
 studioRouter.get("/bot-runtime/forum-bindings", requireFirebaseAuth, (_req: FirebaseAuthRequest, res: Response) => {
   res.json({ ok: true, bindings: getForumTopicBindings() });
+});
+
+studioRouter.put("/bot-runtime/forum-bindings", requireFirebaseAdmin, (req: FirebaseAuthRequest, res: Response) => {
+  if (!Array.isArray(req.body?.bindings) || req.body.bindings.length > 80) {
+    res.status(422).json({ ok: false, error: "لیست اتصالات تاپیک معتبر نیست (حداکثر ۸۰ مورد)." });
+    return;
+  }
+  const saved = updateForumTopicBindings(req.body.bindings);
+  res.json({ ok: true, bindings: saved });
 });
 
 studioRouter.post("/bot-runtime/reset", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {

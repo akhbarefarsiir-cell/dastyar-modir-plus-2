@@ -102,6 +102,30 @@ export const DEFAULT_TOPIC_GROUP_PRESETS = [
   "عمومی",
 ] as const;
 
+export const TOPIC_GROUP_KEYWORD_PRESETS: Record<string, string[]> = {
+  سیاسی: ["دولت", "مجلس", "رئیس‌جمهور", "وزارت", "انتخابات", "دیپلماسی", "سیاست"],
+  ورزشی: ["فوتبال", "لیگ برتر", "تیم ملی", "پرسپولیس", "استقلال", "المپیک", "مسابقات"],
+  اقتصادی: ["بورس", "دلار", "طلا", "سکه", "تورم", "بانک مرکزی", "اقتصاد"],
+  فناوری: ["هوش مصنوعی", "اپل", "گوگل", "اینترنت", "امنیت سایبری", "استارتاپ", "فناوری"],
+  فرهنگی: ["سینما", "جشنواره", "کتاب", "موسیقی", "تئاتر", "نمایشگاه", "فرهنگ"],
+  عمومی: ["فوری", "اطلاعیه", "گزارش", "شهر", "هواشناسی", "حوادث", "خبر"],
+};
+
+export const TOPIC_ROUTING_SAMPLE_TEXTS: Array<{ label: string; text: string }> = [
+  {
+    label: "نمونه سیاسی",
+    text: "گزارش جدید از نشست امروز مجلس و دولت درباره بودجه سال آینده و برنامه‌های دیپلماسی منتشر شد.\n#سیاسی",
+  },
+  {
+    label: "نمونه ورزشی",
+    text: "پیروزی پرگل تیم ملی فوتبال در رقابت‌های انتخابی و صعود در رده‌بندی لیگ برتر.",
+  },
+  {
+    label: "نمونه اقتصادی",
+    text: "آخرین نرخ دلار، طلا و سکه در بازار امروز همراه با تحلیل شاخص بورس تهران.",
+  },
+];
+
 export type ForumTopicTargetType = "group" | "channel" | "reports";
 
 export interface ForumTopicBinding {
@@ -1526,8 +1550,17 @@ export interface TopicRoutingMatch {
   cleanedText: string;
 }
 
-function normalizeTagToken(raw: string): string {
+function normalizePersianChars(raw: string): string {
   return raw
+    .replace(/ي/g, "ی")
+    .replace(/ك/g, "ک")
+    .replace(/ة/g, "ه")
+    .replace(/\u200c/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+function normalizeTagToken(raw: string): string {
+  return normalizePersianChars(raw)
     .trim()
     .replace(/^[#!]+/, "")
     .replace(/_/g, " ")
@@ -1541,16 +1574,38 @@ export function matchTopicRouting(options: {
   forumBindings?: ForumTopicBinding[];
   chatId?: string | number;
   threadId?: number;
+  topicTitle?: string;
 }): TopicRoutingMatch {
-  const { rawText, channels, forumBindings = [], chatId, threadId } = options;
+  const { rawText, channels, forumBindings = [], chatId, threadId, topicTitle } = options;
 
   // 1. Telegram Supergroup Forum Topic binding
   if (chatId !== undefined && chatId !== null && String(chatId).trim() !== "") {
-    const cid = String(chatId).trim();
-    const tid = Number.isFinite(threadId) ? Number(threadId) : 0;
-    const binding = forumBindings.find(
-      (b) => String(b.chatId).trim() === cid && Number(b.threadId || 0) === tid
+    const cid = String(chatId).trim().toLowerCase();
+    const tid = Number.isFinite(threadId) ? Math.max(0, Number(threadId)) : 0;
+    const normTitle = topicTitle ? normalizePersianChars(topicTitle).trim().toLowerCase() : "";
+
+    let binding = forumBindings.find(
+      (b) => String(b.chatId).trim().toLowerCase() === cid && Number(b.threadId || 0) === tid
     );
+    // Telegram General topic sometimes reports message_thread_id = 1 or omitted (0)
+    if (!binding && tid === 1) {
+      binding = forumBindings.find(
+        (b) => String(b.chatId).trim().toLowerCase() === cid && Number(b.threadId || 0) === 0
+      );
+    } else if (!binding && tid === 0) {
+      binding = forumBindings.find(
+        (b) => String(b.chatId).trim().toLowerCase() === cid && Number(b.threadId || 0) === 1
+      );
+    }
+    // Self-heal match by exact topic title inside the same chat if threadId differs
+    if (!binding && normTitle) {
+      binding = forumBindings.find(
+        (b) =>
+          String(b.chatId).trim().toLowerCase() === cid &&
+          normalizePersianChars(b.topicTitle || "").trim().toLowerCase() === normTitle
+      );
+    }
+
     if (binding) {
       if (binding.targetType === "reports") {
         return {
@@ -1563,10 +1618,12 @@ export function matchTopicRouting(options: {
         };
       }
       if (binding.targetType === "channel") {
+        const targetGroupKey = normalizePersianChars(binding.groupName || "").trim().toLowerCase();
         const directChannel = channels.find(
           (ch) =>
             (binding.targetChannelId && ch.id === binding.targetChannelId) ||
-            ch.name.trim() === binding.groupName.trim()
+            normalizePersianChars(ch.name).trim().toLowerCase() === targetGroupKey ||
+            ch.chatId.trim().toLowerCase() === targetGroupKey
         );
         return {
           source: "forum_topic",
@@ -1600,7 +1657,7 @@ export function matchTopicRouting(options: {
   const matchedGroupSet = new Map<string, string>();
 
   // Standalone directive lines or tokens like !سیاسی or >>ورزشی are stripped after matching
-  const directiveRegex = /(?:^|\s)(?:!|>>)([\p{L}\p{N}_]{2,40})(?=\s|$)/gu;
+  const directiveRegex = /(?:^|\s)(?:!|>>)([\p{L}\p{N}_\u200c]{2,40})(?=\s|$)/gu;
   workingText = workingText.replace(directiveRegex, (full, token: string) => {
     const found = groupByToken.get(normalizeTagToken(token));
     if (found) {
@@ -1612,7 +1669,7 @@ export function matchTopicRouting(options: {
   workingText = workingText.replace(/[ \t]{2,}/g, " ").replace(/^\s+|\s+$/g, "");
 
   // Hashtag matching (#سیاسی, #اخبار_ورزشی) — kept in text for normal cleanup rules to govern
-  const hashtagRegex = /#([\p{L}\p{N}_]{2,40})/gu;
+  const hashtagRegex = /#([\p{L}\p{N}_\u200c]{2,40})/gu;
   let tagMatch: RegExpExecArray | null;
   while ((tagMatch = hashtagRegex.exec(rawText)) !== null) {
     const found = groupByToken.get(normalizeTagToken(tagMatch[1]));
@@ -1638,8 +1695,8 @@ export function matchTopicRouting(options: {
     };
   }
 
-  // 3. Per-channel auto-routing keywords (case-insensitive substring match)
-  const lowerText = rawText.toLowerCase();
+  // 3. Per-channel auto-routing keywords (case-insensitive & Arabic/Persian normalized substring match)
+  const lowerText = normalizePersianChars(rawText).toLowerCase();
   if (lowerText.trim()) {
     const channelMap = new Map<string, ChannelConfig>();
     const kwMatched = new Set<string>();
@@ -1649,7 +1706,8 @@ export function matchTopicRouting(options: {
       const keywords = normalizeRoutingKeywordList(ch.routingKeywords);
       let hit = false;
       for (const kw of keywords) {
-        if (lowerText.includes(kw.toLowerCase())) {
+        const normKw = normalizePersianChars(kw).toLowerCase();
+        if (normKw && lowerText.includes(normKw)) {
           kwMatched.add(kw);
           hit = true;
         }

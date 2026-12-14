@@ -226,7 +226,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'workspaceId', 'ownerId', 'channelId', 'channelName', 'chatId',
           'rawText', 'formattedText', 'status', 'telegramMessageId',
-          'errorMessage', 'createdAt', 'updatedAt'
+          'errorMessage', 'mediaType', 'mediaUrl', 'createdAt', 'updatedAt'
         ]) &&
         data.workspaceId == workspaceId && isValidId(data.workspaceId) &&
         isValidId(data.ownerId) &&
@@ -238,6 +238,8 @@ service cloud.firestore {
         data.status is string && data.status in ['DRAFT', 'PUBLISHED', 'EDITED', 'DELETED', 'FAILED'] &&
         data.telegramMessageId is number && data.telegramMessageId >= 0 &&
         data.errorMessage is string && data.errorMessage.size() <= 300 &&
+        (!('mediaType' in data) || (data.mediaType is string && data.mediaType in ['', 'photo', 'video'])) &&
+        (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 2000 && (data.mediaUrl == '' || data.mediaUrl.matches('^https://.+|^/api/media/[a-zA-Z0-9_\\.\\-]+$')))) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -460,7 +462,7 @@ service cloud.firestore {
             (isWorkspaceOwner(workspaceId) &&
               existing().status != 'DELETED' &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'rawText', 'formattedText', 'status', 'telegramMessageId', 'errorMessage', 'updatedAt'
+                'rawText', 'formattedText', 'status', 'telegramMessageId', 'errorMessage', 'mediaType', 'mediaUrl', 'updatedAt'
               ])) ||
             isAdmin()
           );
