@@ -11,7 +11,9 @@ import { workspaceRouter } from "./routes/workspace.js";
 import { bootstrapStore } from "./store.js";
 import {
   shouldAutoStartPolling,
+  startSchedulerLoop,
   startTelegramPolling,
+  stopSchedulerLoop,
   stopTelegramPolling,
 } from "./telegramRuntime.js";
 
@@ -68,6 +70,7 @@ attachFrontend()
   .then(() => {
     const server = app.listen(settings.port, settings.host, () => {
       console.log(`Dastyar Platform running on http://${settings.host}:${settings.port}`);
+      startSchedulerLoop();
       if (shouldAutoStartPolling()) {
         void startTelegramPolling().then((res) => {
           if (!res.ok) {
@@ -78,6 +81,7 @@ attachFrontend()
     });
 
     const shutdown = () => {
+      stopSchedulerLoop();
       stopTelegramPolling();
       server.close(() => process.exit(0));
     };

@@ -5,8 +5,10 @@ import {
   createDefaultStudioConfig,
   type ChannelConfig,
   type ForceSubChannel,
+  type ForumTopicBinding,
   type MenuScreenConfig,
   type MenuScreenId,
+  type SocialPlatformKey,
   type StudioConfig,
 } from "../shared/studio";
 import { PlatformAdminPanel } from "./components/PlatformAdminPanel";
@@ -33,6 +35,7 @@ import {
   listWorkspacePosts,
   loadAdminMeta,
   loadPublicPlatformBundle,
+  updateWorkspaceDoc,
   type PlanDoc,
   type PlatformAdminMetaDoc,
   type PlatformSettingsDoc,
@@ -62,6 +65,14 @@ export const App: React.FC = () => {
     soroush: false,
     igap: false,
   });
+  const [socialConfigured, setSocialConfigured] = useState<Record<SocialPlatformKey, boolean>>({
+    instagram: false,
+    youtube: false,
+    aparat: false,
+    tiktok: false,
+    twitter: false,
+    virasty: false,
+  });
 
   const [platform, setPlatform] = useState<PlatformSettingsDoc>({
     botName: defaults.botName,
@@ -73,6 +84,7 @@ export const App: React.FC = () => {
     forceSubscriptionEnabled: defaults.forceSubscriptionEnabled,
     reportBackupEnabled: defaults.reportBackupEnabled,
     modules: defaults.modules,
+    socialModules: defaults.socialModules,
   });
   const [adminMeta, setAdminMeta] = useState<PlatformAdminMetaDoc>({
     adminPhone: SUPER_ADMIN_PHONE,
@@ -109,9 +121,11 @@ export const App: React.FC = () => {
           const data = (await res.json()) as {
             configured?: boolean;
             relaysConfigured?: typeof relaysConfigured;
+            socialConfigured?: typeof socialConfigured;
           };
           setBotConfigured(Boolean(data.configured));
           if (data.relaysConfigured) setRelaysConfigured(data.relaysConfigured);
+          if (data.socialConfigured) setSocialConfigured(data.socialConfigured);
         }
       } catch {
         // Leave default unconfigured flags.
@@ -138,20 +152,36 @@ export const App: React.FC = () => {
     return unsubscribe;
   }, []);
 
+  const areForumBindingsEqual = (a: ForumTopicBinding[], b: ForumTopicBinding[]): boolean => {
+    if (a.length !== b.length) return false;
+    return a.every(
+      (item, idx) =>
+        item.chatId === b[idx]?.chatId &&
+        item.threadId === b[idx]?.threadId &&
+        item.groupName === b[idx]?.groupName &&
+        item.topicTitle === b[idx]?.topicTitle &&
+        (item.targetType || "group") === (b[idx]?.targetType || "group") &&
+        (item.targetChannelId || "") === (b[idx]?.targetChannelId || "")
+    );
+  };
+
   const syncRuntimeToServer = useCallback(
     async (override?: {
-      platform: PlatformSettingsDoc;
-      screens: Record<MenuScreenId, MenuScreenConfig>;
-      forceSubChannels: ForceSubChannel[];
+      platform?: PlatformSettingsDoc;
+      screens?: Record<MenuScreenId, MenuScreenConfig>;
+      forceSubChannels?: ForceSubChannel[];
       channels?: StoredChannel[];
       adminMeta?: PlatformAdminMetaDoc;
+      topicForumBindings?: ForumTopicBinding[];
+      replaceForumBindings?: boolean;
     }): Promise<boolean> => {
       const p = override?.platform ?? platform;
       const sc = override?.screens ?? screens;
       const fsub = override?.forceSubChannels ?? forceSubChannels;
       const chs = override?.channels ?? channels;
       const meta = override?.adminMeta ?? adminMeta;
-      const snapshot: StudioConfig = {
+      const bindings = override?.topicForumBindings ?? workspace?.topicForumBindings ?? [];
+      const snapshot: StudioConfig & { replaceForumBindings?: boolean } = {
         ...createDefaultStudioConfig(),
         botName: p.botName,
         botUsername: p.botUsername || DEFAULT_BOT_USERNAME,
@@ -165,16 +195,31 @@ export const App: React.FC = () => {
         forceSubscriptionEnabled: p.forceSubscriptionEnabled,
         reportBackupEnabled: p.reportBackupEnabled,
         modules: p.modules,
+        socialModules: p.socialModules ?? defaults.socialModules,
         forceSubChannels: fsub,
         channels: chs.map(({ verifiedTitle: _, ...rest }) => rest),
+        topicForumBindings: bindings,
         screens: sc,
+        replaceForumBindings: Boolean(override?.replaceForumBindings),
       };
       try {
         const res = await authedFetch("/api/bot-runtime/sync", {
           method: "POST",
           body: JSON.stringify(snapshot),
         });
-        return res.ok;
+        if (!res.ok) return false;
+        const data = (await res.json()) as { topicForumBindings?: ForumTopicBinding[] };
+        if (
+          workspace &&
+          !override?.replaceForumBindings &&
+          Array.isArray(data.topicForumBindings) &&
+          !areForumBindingsEqual(data.topicForumBindings, bindings)
+        ) {
+          const merged = data.topicForumBindings;
+          setWorkspace((prev) => (prev ? { ...prev, topicForumBindings: merged } : prev));
+          void updateWorkspaceDoc(workspace.id, { topicForumBindings: merged }).catch(() => {});
+        }
+        return true;
       } catch {
         return false;
       }
@@ -248,17 +293,39 @@ export const App: React.FC = () => {
     void syncRuntimeToServer();
   }, [isAdmin, bundleLoaded, loadingWorkspace, workspace?.id, syncRuntimeToServer]);
 
-  // Re-sync automatically if the backend container restarted while the admin tab stayed open
+  // Re-sync automatically if the backend container restarted or Telegram /bindtopic updated forum bindings
   useEffect(() => {
-    if (!isAdmin || !bundleLoaded || channels.length === 0) return;
+    if (!bundleLoaded || !workspace) return;
     const checkAndResync = async () => {
       if (document.visibilityState === "hidden") return;
       try {
         const res = await fetch("/api/telegram/status");
-        if (!res.ok) return;
-        const data = (await res.json()) as { channelsCount?: number };
-        if (data.channelsCount === 0) {
-          void syncRuntimeToServer();
+        if (res.ok) {
+          const data = (await res.json()) as { channelsCount?: number };
+          if (isAdmin && data.channelsCount === 0 && channels.length > 0) {
+            void syncRuntimeToServer();
+            return;
+          }
+        }
+        if (user) {
+          const bindRes = await authedFetch("/api/bot-runtime/forum-bindings");
+          if (bindRes.ok) {
+            const bindData = (await bindRes.json()) as { bindings?: ForumTopicBinding[] };
+            if (Array.isArray(bindData.bindings) && bindData.bindings.length > 0) {
+              const current = workspace.topicForumBindings ?? [];
+              const seen = new Set(current.map((b) => `${b.chatId}:${b.threadId}`));
+              const additions = bindData.bindings.filter(
+                (b) => !seen.has(`${b.chatId}:${b.threadId}`)
+              );
+              if (additions.length > 0) {
+                const merged = [...current, ...additions].slice(0, 80);
+                setWorkspace((prev) => (prev ? { ...prev, topicForumBindings: merged } : prev));
+                void updateWorkspaceDoc(workspace.id, { topicForumBindings: merged }).catch(
+                  () => {}
+                );
+              }
+            }
+          }
         }
       } catch {
         // Ignore transient network errors.
@@ -270,7 +337,7 @@ export const App: React.FC = () => {
       window.removeEventListener("focus", checkAndResync);
       document.removeEventListener("visibilitychange", checkAndResync);
     };
-  }, [isAdmin, bundleLoaded, channels.length, syncRuntimeToServer]);
+  }, [isAdmin, bundleLoaded, channels.length, workspace, user, syncRuntimeToServer]);
 
   const handleSignIn = async (selectedPlanId?: string) => {
     setAuthError(null);
@@ -485,6 +552,7 @@ export const App: React.FC = () => {
                 defaultSignature={workspace.defaultSignature}
                 botConfigured={botConfigured}
                 relaysConfigured={relaysConfigured}
+                socialConfigured={socialConfigured}
                 onGoToMessengerGuide={() => setActiveTab("subscription")}
                 platformModules={{
                   rubika: platform.modules.rubika && workspace.modules.rubika,
@@ -493,6 +561,38 @@ export const App: React.FC = () => {
                   soroush: platform.modules.soroush && workspace.modules.soroush,
                   igap: platform.modules.igap && workspace.modules.igap,
                   transfer_bots: platform.modules.transfer_bots && workspace.modules.transfer_bots,
+                }}
+                socialModules={{
+                  instagram:
+                    (platform.socialModules?.instagram ?? true) &&
+                    (workspace.socialModules?.instagram ?? true),
+                  youtube:
+                    (platform.socialModules?.youtube ?? true) &&
+                    (workspace.socialModules?.youtube ?? true),
+                  aparat:
+                    (platform.socialModules?.aparat ?? true) &&
+                    (workspace.socialModules?.aparat ?? true),
+                  tiktok:
+                    (platform.socialModules?.tiktok ?? true) &&
+                    (workspace.socialModules?.tiktok ?? true),
+                  twitter:
+                    (platform.socialModules?.twitter ?? true) &&
+                    (workspace.socialModules?.twitter ?? true),
+                  virasty:
+                    (platform.socialModules?.virasty ?? true) &&
+                    (workspace.socialModules?.virasty ?? true),
+                }}
+                topicForumBindings={workspace.topicForumBindings ?? []}
+                onForumBindingsChange={async (next) => {
+                  setWorkspace((prev) => (prev ? { ...prev, topicForumBindings: next } : prev));
+                  await updateWorkspaceDoc(workspace.id, { topicForumBindings: next });
+                  if (isAdmin) {
+                    return syncRuntimeToServer({
+                      topicForumBindings: next,
+                      replaceForumBindings: true,
+                    });
+                  }
+                  return true;
                 }}
               />
             )}
@@ -533,6 +633,8 @@ export const App: React.FC = () => {
                 channels={channels}
                 relaysConfigured={relaysConfigured}
                 onRelaysConfiguredChange={setRelaysConfigured}
+                socialConfigured={socialConfigured}
+                onSocialConfiguredChange={setSocialConfigured}
                 onChannelsChange={async (next) => {
                   setChannels(next);
                   if (isAdmin) {

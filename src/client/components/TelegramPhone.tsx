@@ -8,13 +8,16 @@ import {
   MESSENGER_META,
   resolveWatermarkPosition,
   safeTelegramUrl,
+  SOCIAL_GUIDE_MAP,
+  SOCIAL_PLATFORMS,
   WATERMARK_POSITION_LABELS,
   type BotButtonItem,
   type ChannelConfig,
+  type ExtendedMessengerKey,
   type FixedWatermarkPosition,
   type MediaPosition,
   type MenuScreenId,
-  type MessengerKey,
+  type SocialPlatformKey,
   type StudioConfig,
 } from "../../shared/studio";
 import { SafeTelegramText } from "./SafeTelegramText";
@@ -33,8 +36,8 @@ interface TelegramPhoneProps {
   channel?: ChannelConfig | null;
   defaultSignature?: string;
   rawText?: string;
-  messenger?: MessengerKey;
-  onChangeMessenger?: (next: MessengerKey) => void;
+  messenger?: ExtendedMessengerKey;
+  onChangeMessenger?: (next: ExtendedMessengerKey) => void;
   showPhotoToggle?: boolean;
   defaultShowPhoto?: boolean;
   randomSeed?: number;
@@ -42,6 +45,7 @@ interface TelegramPhoneProps {
   customMediaUrl?: string | null;
   customMediaType?: "photo" | "video" | null;
   mediaPositionOverride?: MediaPosition;
+  boldFirstLineOverride?: boolean;
 }
 
 const WM_POSITION_CLASSES: Record<FixedWatermarkPosition, string> = {
@@ -59,7 +63,15 @@ const FONT_PRESET_CLASSES: Record<NonNullable<ChannelConfig["fontPreset"]>, stri
   mono: "font-mono text-[12px]",
 };
 
-const MESSENGERS: MessengerKey[] = ["telegram", "bale", "soroush", "rubika", "eitaa", "igap"];
+const MESSENGERS: ExtendedMessengerKey[] = [
+  "telegram",
+  "bale",
+  "soroush",
+  "rubika",
+  "eitaa",
+  "igap",
+  ...SOCIAL_PLATFORMS,
+];
 
 export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
   mode,
@@ -82,6 +94,7 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
   customMediaUrl,
   customMediaType,
   mediaPositionOverride,
+  boldFirstLineOverride,
 }) => {
   const [toast, setToast] = useState<string | null>(null);
   const [workspaceInput, setWorkspaceInput] = useState("");
@@ -128,8 +141,9 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
       defaultChannelSignature: defaultSignature,
       messenger,
       hasMedia: effectiveHasMedia,
+      boldFirstLine: boldFirstLineOverride,
     });
-  }, [mode, channel, rawText, defaultSignature, messenger, effectiveHasMedia]);
+  }, [mode, channel, rawText, defaultSignature, messenger, effectiveHasMedia, boldFirstLineOverride]);
 
   const handleButtonClick = (btn: BotButtonItem) => {
     setToast(null);
@@ -411,9 +425,25 @@ export const TelegramPhone: React.FC<TelegramPhoneProps> = ({
                   {channel.silentMode && <BellOff className="h-3 w-3" />}
                   {MESSENGER_META[messenger].nameFa}
                 </span>
-                <span className="font-mono tabular-nums" dir="ltr">
-                  {formattedPost.output.length} ch
-                </span>
+                {(() => {
+                  const socialGuide = (SOCIAL_PLATFORMS as readonly string[]).includes(messenger)
+                    ? SOCIAL_GUIDE_MAP[messenger as SocialPlatformKey]
+                    : null;
+                  const maxLen = socialGuide?.maxTextLength;
+                  const overLimit = Boolean(maxLen && formattedPost.output.length > maxLen);
+                  return (
+                    <span
+                      className={`font-mono tabular-nums ${
+                        overLimit ? "font-bold text-amber-700" : ""
+                      }`}
+                      dir="ltr"
+                    >
+                      {maxLen
+                        ? `${formattedPost.output.length} / ${maxLen} ch`
+                        : `${formattedPost.output.length} ch`}
+                    </span>
+                  );
+                })()}
               </div>
             </div>
           );

@@ -1,6 +1,11 @@
 import { Save } from "lucide-react";
 import React, { useState } from "react";
-import type { ChannelConfig, DomesticMessengerKey } from "../../shared/studio";
+import {
+  createDefaultStudioConfig,
+  type ChannelConfig,
+  type DomesticMessengerKey,
+  type SocialPlatformKey,
+} from "../../shared/studio";
 import {
   createSubscriptionRequest,
   PLAN_LABELS,
@@ -21,6 +26,8 @@ interface SubscriptionPanelProps {
   channels: StoredChannel[];
   relaysConfigured: Record<DomesticMessengerKey, boolean>;
   onRelaysConfiguredChange: (next: Record<DomesticMessengerKey, boolean>) => void;
+  socialConfigured?: Record<SocialPlatformKey, boolean>;
+  onSocialConfiguredChange?: (next: Record<SocialPlatformKey, boolean>) => void;
   onChannelsChange: (next: StoredChannel[]) => void | Promise<boolean>;
   plans: PlanDoc[];
   requests: SubscriptionRequestDoc[];
@@ -55,6 +62,8 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
   channels,
   relaysConfigured,
   onRelaysConfiguredChange,
+  socialConfigured,
+  onSocialConfiguredChange,
   onChannelsChange,
   plans,
   requests,
@@ -70,6 +79,9 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
   const [supportUsername, setSupportUsername] = useState(workspace.supportUsername);
   const [announcementUsername, setAnnouncementUsername] = useState(workspace.announcementUsername);
   const [modules, setModules] = useState<WorkspaceDoc["modules"]>(workspace.modules);
+  const [socialModules, setSocialModules] = useState<Record<SocialPlatformKey, boolean>>(
+    workspace.socialModules ?? createDefaultStudioConfig().socialModules!
+  );
   const [savingWs, setSavingWs] = useState(false);
   const [wsNotice, setWsNotice] = useState<string | null>(null);
 
@@ -95,6 +107,7 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
         supportUsername: supportUsername.replace(/^@/, "").trim().slice(0, 64),
         announcementUsername: announcementUsername.replace(/^@/, "").trim().slice(0, 64),
         modules,
+        socialModules,
       };
       await updateWorkspaceDoc(workspace.id, patch);
       onWorkspaceChange({
@@ -115,6 +128,13 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
     setModules(nextModules);
     await updateWorkspaceDoc(workspace.id, { modules: nextModules });
     onWorkspaceChange({ ...workspace, modules: nextModules });
+  };
+
+  const handleToggleSocialModule = async (key: SocialPlatformKey, enabled: boolean) => {
+    const nextSocial = { ...socialModules, [key]: enabled };
+    setSocialModules(nextSocial);
+    await updateWorkspaceDoc(workspace.id, { socialModules: nextSocial });
+    onWorkspaceChange({ ...workspace, socialModules: nextSocial });
   };
 
   const handleSubmitRequest = async (e: React.FormEvent) => {
@@ -252,14 +272,18 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
         </form>
       </section>
 
-      {/* Transparent step-by-step domestic messengers guide, credentials & instant connection inputs */}
+      {/* Transparent step-by-step domestic & social messengers guide, credentials & instant connection inputs */}
       <DomesticMessengerGuide
         isAdmin={isAdmin}
         workspaceId={workspace.id}
         relaysConfigured={relaysConfigured}
         onRelaysConfiguredChange={onRelaysConfiguredChange}
+        socialConfigured={socialConfigured}
+        onSocialConfiguredChange={onSocialConfiguredChange}
         modules={modules}
         onToggleModule={(key, next) => void handleToggleModule(key, next)}
+        socialModules={socialModules}
+        onToggleSocialModule={(key, next) => void handleToggleSocialModule(key, next)}
         channels={channels}
         onChannelsChange={onChannelsChange}
         onGoToChannels={onGoToChannels}

@@ -7,8 +7,17 @@ export const DEFAULT_PANEL_SUBTITLE =
 
 export type MessengerKey = "telegram" | "rubika" | "bale" | "eitaa" | "soroush" | "igap";
 export type DomesticMessengerKey = Exclude<MessengerKey, "telegram">;
+export type SocialPlatformKey =
+  | "instagram"
+  | "youtube"
+  | "aparat"
+  | "tiktok"
+  | "twitter"
+  | "virasty";
+export type ExtendedMessengerKey = MessengerKey | SocialPlatformKey;
 export type RemovalScope = "line" | "match";
 export type QueueMode = "IMMEDIATE" | "SCHEDULED" | "RECURRING" | "DRAFT";
+export type ScheduleKind = "delay" | "once" | "recurring";
 export type WatermarkPosition =
   | "bottom-right"
   | "bottom-left"
@@ -75,22 +84,79 @@ export interface ChannelCleanupConfig {
   customRules: CustomCleanupRule[];
 }
 
+export type TopicRoutingMode = "defaults" | "ask" | "auto" | "group";
+
+export const TOPIC_ROUTING_MODE_LABELS: Record<TopicRoutingMode, string> = {
+  defaults: "فقط کانال‌های پیش‌فرض",
+  ask: "انتخاب گروه هنگام ارسال (با دکمه)",
+  auto: "تشخیص خودکار با هشتگ و کلیدواژه",
+  group: "ارسال ثابت به یک گروه موضوعی",
+};
+
+export const DEFAULT_TOPIC_GROUP_PRESETS = [
+  "سیاسی",
+  "ورزشی",
+  "اقتصادی",
+  "فناوری",
+  "فرهنگی",
+  "عمومی",
+] as const;
+
+export type ForumTopicTargetType = "group" | "channel" | "reports";
+
+export interface ForumTopicBinding {
+  id: string;
+  chatId: string;
+  chatTitle: string;
+  threadId: number;
+  topicTitle: string;
+  groupName: string;
+  targetType?: ForumTopicTargetType;
+  targetChannelId?: string;
+}
+
 export interface ChannelConfig {
   id: string;
   name: string;
   chatId: string;
   isDefault: boolean;
+  topicGroups?: string[];
+  routingKeywords?: string[];
   queueMode: QueueMode;
   useDefaultSignature: boolean;
   signature: string;
   signaturePosition?: SignaturePosition;
   mediaPosition?: MediaPosition;
+  boldFirstLine?: boolean;
   cleanup: ChannelCleanupConfig;
   watermark: WatermarkConfig;
   fontPreset?: ChannelFontPreset;
   silentMode?: boolean;
   disableWebPagePreview?: boolean;
   relays: Record<DomesticMessengerKey, { enabled: boolean; target: string }>;
+  socialRelays?: Record<SocialPlatformKey, { enabled: boolean; target: string }>;
+}
+
+export interface ScheduledPublishJobSummary {
+  id: string;
+  workspaceId: string;
+  ownerUid: string;
+  channelIds: string[];
+  channelNames: string[];
+  rawText: string;
+  mediaType?: "photo" | "video" | "document";
+  mediaUrl?: string;
+  boldFirstLine?: boolean;
+  kind: ScheduleKind;
+  delayMinutes?: number;
+  repeatIntervalMinutes?: number;
+  nextRunAt: string;
+  lastRunAt?: string | null;
+  runCount: number;
+  maxRuns?: number | null;
+  paused: boolean;
+  lastStatus?: string;
+  createdAt: string;
 }
 
 export interface ForceSubChannel {
@@ -141,8 +207,10 @@ export interface StudioConfig {
   forceSubscriptionEnabled: boolean;
   reportBackupEnabled: boolean;
   modules: Record<DomesticMessengerKey | "transfer_bots", boolean>;
+  socialModules?: Record<SocialPlatformKey, boolean>;
   forceSubChannels: ForceSubChannel[];
   channels: ChannelConfig[];
+  topicForumBindings?: ForumTopicBinding[];
   screens: Record<MenuScreenId, MenuScreenConfig>;
   sampleCaption: string;
   includeSamplePhoto: boolean;
@@ -156,7 +224,7 @@ export interface FormatResult {
 }
 
 export const MESSENGER_META: Record<
-  MessengerKey,
+  ExtendedMessengerKey,
   { nameFa: string; supportsMediaHtml: boolean; note: string | null }
 > = {
   telegram: { nameFa: "تلگرام", supportsMediaHtml: true, note: null },
@@ -185,6 +253,36 @@ export const MESSENGER_META: Record<
     supportsMediaHtml: true,
     note: "فرمت متن با مکانیزم اختصاصی TextSigns حفظ می‌شود.",
   },
+  instagram: {
+    nameFa: "اینستاگرام",
+    supportsMediaHtml: false,
+    note: "انتشار در اینستاگرام از طریق Graph API نیازمند عکس یا ویدیو است (متن بدون رسانه ارسال نمی‌شود).",
+  },
+  youtube: {
+    nameFa: "یوتیوب",
+    supportsMediaHtml: false,
+    note: "خط اول متن به‌عنوان عنوان ویدیو و ادامه متن به‌عنوان توضیحات (Description) ارسال می‌شود؛ ویدیو الزامی است.",
+  },
+  aparat: {
+    nameFa: "آپارات",
+    supportsMediaHtml: false,
+    note: "خط اول تیتر ویدیو در آپارات و متن بعدی شرح ویدیو خواهد بود؛ آپلود ویدیو الزامی است.",
+  },
+  tiktok: {
+    nameFa: "تیک‌تاک",
+    supportsMediaHtml: false,
+    note: "تیک‌تاک فقط انتشار ویدیو به همراه کپشن ساده (حداکثر ۲۲۰۰ کاراکتر) را می‌پذیرد.",
+  },
+  twitter: {
+    nameFa: "توییتر (X)",
+    supportsMediaHtml: false,
+    note: "پیام‌ها به متن ساده تبدیل می‌شوند (محدودیت ۲۸۰ کاراکتر در پست استاندارد؛ متن بلندتر خلاصه یا بریده می‌شود).",
+  },
+  virasty: {
+    nameFa: "ویراستی",
+    supportsMediaHtml: false,
+    note: "متن ساده به‌همراه عکس یا ویدیوی ضمیمه از طریق درگاه ویراستی ارسال می‌شود.",
+  },
 };
 
 export const DOMESTIC_MESSENGERS: DomesticMessengerKey[] = [
@@ -194,6 +292,158 @@ export const DOMESTIC_MESSENGERS: DomesticMessengerKey[] = [
   "rubika",
   "igap",
 ];
+
+export const SOCIAL_PLATFORMS: SocialPlatformKey[] = [
+  "instagram",
+  "youtube",
+  "aparat",
+  "tiktok",
+  "twitter",
+  "virasty",
+];
+
+export interface SocialPlatformGuide {
+  key: SocialPlatformKey;
+  nameFa: string;
+  emoji: string;
+  mode: "direct_api" | "relay_worker";
+  modeLabel: string;
+  envName: string;
+  apiHost: string;
+  requiresMedia: "none" | "photo_or_video" | "video";
+  mediaRequirementLabel: string;
+  maxTextLength: number;
+  targetPlaceholder: string;
+  targetHelp: string;
+  steps: string[];
+}
+
+export const SOCIAL_PLATFORM_GUIDES: SocialPlatformGuide[] = [
+  {
+    key: "instagram",
+    nameFa: "اینستاگرام",
+    emoji: "📸",
+    mode: "direct_api",
+    modeLabel: "Instagram Graph API (یا Worker)",
+    envName: "INSTAGRAM_ACCESS_TOKEN",
+    apiHost: "graph.facebook.com",
+    requiresMedia: "photo_or_video",
+    mediaRequirementLabel: "عکس یا ویدیو الزامی (متن خالی قابل انتشار نیست)",
+    maxTextLength: 2200,
+    targetPlaceholder: "IG Business Account ID (مثلاً 178414...)",
+    targetHelp: "شناسه عددی اکانت بیزینس اینستاگرام متصل به Meta Graph API",
+    steps: [
+      "صفحه اینستاگرام را به نوع Business یا Creator تبدیل کرده و به Facebook Page متصل کنید.",
+      "توکن دسترسی دارای مجوز instagram_content_publish را از Meta Developer دریافت کنید.",
+      "توکن را در بخش تنظیمات اتصال پلتفرم‌ها وارد کنید و شناسه IG User ID را در تنظیمات کانال ثبت نمایید.",
+      "به خاطر محدودیت رسمی اینستاگرام، فقط پست‌های دارای عکس یا ویدیو به این پلتفرم ارسال می‌شوند.",
+    ],
+  },
+  {
+    key: "youtube",
+    nameFa: "یوتیوب",
+    emoji: "▶️",
+    mode: "relay_worker",
+    modeLabel: "YouTube Data API v3 / Worker",
+    envName: "YOUTUBE_ACCESS_TOKEN",
+    apiHost: "www.googleapis.com",
+    requiresMedia: "video",
+    mediaRequirementLabel: "ویدیو الزامی (خط اول = عنوان ویدیو)",
+    maxTextLength: 5000,
+    targetPlaceholder: "Channel ID یا Playlist ID (مثلاً UC...)",
+    targetHelp: "شناسه کانال یوتیوب یا پلی‌لیست مقصد برای انتشار ویدیوها",
+    steps: [
+      "در Google Cloud Console پروژه بسازید و YouTube Data API v3 را فعال کنید.",
+      "توکن OAuth دارای دسترسی youtube.upload یا آدرس Worker آپلودر را در بخش اعتبارنامه‌ها ذخیره کنید.",
+      "شناسه کانال یوتیوب را در تنظیمات کانال ثبت کنید تا پست‌های ویدیویی همراه با تیتر خط اول منتشر شوند.",
+    ],
+  },
+  {
+    key: "aparat",
+    nameFa: "آپارات",
+    emoji: "🎬",
+    mode: "relay_worker",
+    modeLabel: "وب‌سرویس آپارات / Worker",
+    envName: "APARAT_API_TOKEN",
+    apiHost: "www.aparat.com",
+    requiresMedia: "video",
+    mediaRequirementLabel: "ویدیو الزامی (خط اول = عنوان، مابقی = توضیحات)",
+    maxTextLength: 3000,
+    targetPlaceholder: "نام کاربری کانال آپارات یا کد دسته‌بندی",
+    targetHelp: "نام کاربری کانال آپارات شما (مثلاً news_channel)",
+    steps: [
+      "وارد حساب کاربری آپارات شوید و توکن وب‌سرویس بارگذاری ویدیو را از پشتیبانی/پنل API دریافت کنید.",
+      "توکن و در صورت نیاز آدرس Worker واسط را در تب پیام‌رسان‌ها و شبکه‌ها ثبت کنید.",
+      "نام کانال آپارات را در تنظیمات کانال وارد کنید تا فایل‌های ویدیویی به‌صورت خودکار ارسال شوند.",
+    ],
+  },
+  {
+    key: "tiktok",
+    nameFa: "تیک‌تاک",
+    emoji: "🎵",
+    mode: "relay_worker",
+    modeLabel: "TikTok Content Posting API / Worker",
+    envName: "TIKTOK_ACCESS_TOKEN",
+    apiHost: "open.tiktokapis.com",
+    requiresMedia: "video",
+    mediaRequirementLabel: "ویدیو الزامی (کپشن ساده تا ۲۲۰۰ کاراکتر)",
+    maxTextLength: 2200,
+    targetPlaceholder: "@tiktok_username یا Open ID",
+    targetHelp: "نام کاربری یا Open ID حساب تیک‌تاک متصل به Content Posting API",
+    steps: [
+      "اپلیکیشن خود را در TikTok for Developers ثبت کرده و دسترسی video.publish را بگیرید.",
+      "توکن دسترسی یا آدرس Worker واسط را در بخش تنظیمات اتصال ذخیره کنید.",
+      "آی‌دی مقصد تیک‌تاک را در تنظیمات کانال قرار دهید تا پست‌های ویدیویی با واترمارک اختصاصی ارسال شوند.",
+    ],
+  },
+  {
+    key: "twitter",
+    nameFa: "توییتر (X)",
+    emoji: "𝕏",
+    mode: "direct_api",
+    modeLabel: "X API v2 / Worker",
+    envName: "TWITTER_BEARER_TOKEN",
+    apiHost: "api.x.com",
+    requiresMedia: "none",
+    mediaRequirementLabel: "متن، عکس و ویدیو پشتیبانی می‌شود (محدودیت ۲۸۰ کاراکتر)",
+    maxTextLength: 280,
+    targetPlaceholder: "@x_handle یا Account Key",
+    targetHelp: "نام کاربری X (برای نگهداری و اتصال به Worker یا توییت مستقیم)",
+    steps: [
+      "در Developer Portal پلتفرم X یک اپلیکیشن با سطح دسترسی Read & Write بسازید.",
+      "توکن Bearer / OAuth 2.0 User Context را در بخش اتصال شبکه‌ها وارد نمایید.",
+      "در صورت انتشار متن بالای ۲۸۰ کاراکتر، سیستم به‌صورت خودکار خلاصه + تیتر خط اول را تنظیم می‌کند.",
+    ],
+  },
+  {
+    key: "virasty",
+    nameFa: "ویراستی",
+    emoji: "🕊️",
+    mode: "relay_worker",
+    modeLabel: "درگاه اختصاصی ویراستی (Worker)",
+    envName: "VIRASTY_API_TOKEN",
+    apiHost: "virasty.com",
+    requiresMedia: "none",
+    mediaRequirementLabel: "متن، عکس و ویدیو پشتیبانی می‌شود",
+    maxTextLength: 2000,
+    targetPlaceholder: "@virasty_username",
+    targetHelp: "نام کاربری صفحه ویراستی برای انتشار خودکار ویراست‌ها",
+    steps: [
+      "توکن دسترسی یا نشست ربات انتقال ویراستی را در Worker اختصاصی راه‌اندازی کنید.",
+      "توکن و آدرس Worker ویراستی را در تنظیمات اتصال پلتفرم ذخیره کنید.",
+      "نام کاربری صفحه ویراستی را در تنظیمات کانال وارد کنید تا مطالب هم‌زمان در ویراستی منتشر شوند.",
+    ],
+  },
+];
+
+export const SOCIAL_GUIDE_MAP: Record<SocialPlatformKey, SocialPlatformGuide> = {
+  instagram: SOCIAL_PLATFORM_GUIDES[0],
+  youtube: SOCIAL_PLATFORM_GUIDES[1],
+  aparat: SOCIAL_PLATFORM_GUIDES[2],
+  tiktok: SOCIAL_PLATFORM_GUIDES[3],
+  twitter: SOCIAL_PLATFORM_GUIDES[4],
+  virasty: SOCIAL_PLATFORM_GUIDES[5],
+};
 
 export interface DomesticMessengerGuide {
   key: DomesticMessengerKey;
@@ -450,11 +700,14 @@ export function createDefaultChannel(
     name,
     chatId,
     isDefault,
+    topicGroups: [],
+    routingKeywords: [],
     queueMode: "IMMEDIATE",
     useDefaultSignature: true,
     signature: "",
     signaturePosition: "end",
     mediaPosition: "top",
+    boldFirstLine: true,
     cleanup: createDefaultCleanup(),
     watermark: {
       enabled: true,
@@ -474,6 +727,14 @@ export function createDefaultChannel(
       eitaa: { enabled: false, target: "" },
       soroush: { enabled: false, target: "" },
       igap: { enabled: false, target: "" },
+    },
+    socialRelays: {
+      instagram: { enabled: false, target: "" },
+      youtube: { enabled: false, target: "" },
+      aparat: { enabled: false, target: "" },
+      tiktok: { enabled: false, target: "" },
+      twitter: { enabled: false, target: "" },
+      virasty: { enabled: false, target: "" },
     },
   };
 }
@@ -499,6 +760,14 @@ export function createDefaultStudioConfig(): StudioConfig {
       igap: true,
       transfer_bots: true,
     },
+    socialModules: {
+      instagram: true,
+      youtube: true,
+      aparat: true,
+      tiktok: true,
+      twitter: true,
+      virasty: true,
+    },
     forceSubChannels: [
       {
         id: "fsub-1",
@@ -509,6 +778,7 @@ export function createDefaultStudioConfig(): StudioConfig {
       },
     ],
     channels: [],
+    topicForumBindings: [],
     screens: {
       force_sub: {
         id: "force_sub",
@@ -635,6 +905,20 @@ export function createDefaultStudioConfig(): StudioConfig {
             enabled: true,
           },
           { id: "m-10", label: "⚙️ تنظیمات فضای کاری", callback: "menu:settings", row: 6, enabled: true },
+          {
+            id: "m-11",
+            label: "🎯 گروه‌ها و هدایت موضوعی",
+            callback: "menu:routing",
+            row: 6,
+            enabled: true,
+          },
+          {
+            id: "m-12",
+            label: "⏰ زمان‌بندی و تکرار",
+            callback: "menu:schedule",
+            row: 7,
+            enabled: true,
+          },
         ],
       },
       channel_menu: {
@@ -710,11 +994,14 @@ export function createDefaultStudioConfig(): StudioConfig {
           { id: "c-12", label: "⏱ صف انتشار", callback: "chcfg:queue", row: 6, enabled: true },
           { id: "c-13", label: "🔇 بی‌صدا / لینک", callback: "chcfg:delivery", row: 7, enabled: true },
           { id: "c-14", label: "📤 ارسال تست", callback: "chcfg:test_post", row: 7, enabled: true },
+          { id: "c-15", label: "🏷 گروه‌ها و کلیدواژه", callback: "chcfg:groups", row: 8, enabled: true },
+          { id: "c-16", label: "📰 تیتر بولد خط اول", callback: "chcfg:headline", row: 8, enabled: true },
+          { id: "c-17", label: "📱 شبکه‌های اجتماعی", callback: "chcfg:social", row: 9, enabled: true },
           {
             id: "c-back",
             label: "🔙 بازگشت به منوی اصلی",
             callback: "menu:home",
-            row: 8,
+            row: 10,
             enabled: true,
             targetScreen: "main_panel",
           },
@@ -907,6 +1194,33 @@ export const DEFAULT_SUBMENUS_BY_SCREEN: Partial<Record<MenuScreenId, BotSubmenu
         { id: "sms-4", label: "🔙 بازگشت به منوی اصلی", callback: "menu:home", row: 3, enabled: true },
       ],
     },
+    {
+      id: "sub-main-routing",
+      triggerCallback: "menu:routing",
+      title: "🎯 گروه‌ها و هدایت موضوعی",
+      message:
+        "🎯 <b>انتشار چندکاناله و دسته‌بندی موضوعی</b>\nبرای تفکیک کانال‌ها (مثلاً سیاسی ۱ تا ۳ و ورزشی ۴ تا ۶)، ساخت خودکار تاپیک‌های گروه تلگرام، و مدیریت کانال گزارش خطا از دکمه‌های زیر استفاده کنید:",
+      buttons: [
+        { id: "smrt-1", label: "⭐ حالت پیش‌فرض‌ها", callback: "rt:mode:defaults", row: 1, enabled: true },
+        { id: "smrt-2", label: "🎛 انتخاب با دکمه هنگام ارسال", callback: "rt:mode:ask", row: 1, enabled: true },
+        { id: "smrt-3", label: "🤖 تشخیص خودکار هشتگ/کلیدواژه", callback: "rt:mode:auto", row: 2, enabled: true },
+        { id: "smrt-4", label: "💬 ساخت و مدیریت تاپیک‌های گروه", callback: "rt:topics", row: 2, enabled: true },
+        { id: "smrt-5", label: "🔙 بازگشت به منوی اصلی", callback: "menu:home", row: 3, enabled: true },
+      ],
+    },
+    {
+      id: "sub-main-schedule",
+      triggerCallback: "menu:schedule",
+      title: "⏰ زمان‌بندی و تکرار",
+      message:
+        "⏰ <b>صف ارسال با تاخیر، زمان‌دار و تکرارشونده</b>\nبا دستور <code>/delay دقیقه | متن</code> یا <code>/repeat دقیقه | متن</code> پیام زمان‌دار بسازید، یا صف فعلی را مدیریت کنید:",
+      buttons: [
+        { id: "smsc-1", label: "📋 لیست و مدیریت صف", callback: "sched:list", row: 1, enabled: true },
+        { id: "smsc-2", label: "⏱ ثبت ارسال با تاخیر", callback: "sched:new_delay", row: 2, enabled: true },
+        { id: "smsc-3", label: "🔁 ثبت ارسال تکرارشونده", callback: "sched:new_repeat", row: 2, enabled: true },
+        { id: "smsc-4", label: "🔙 بازگشت به منوی اصلی", callback: "menu:home", row: 3, enabled: true },
+      ],
+    },
   ],
   channel_menu: [
     {
@@ -949,6 +1263,17 @@ export const DEFAULT_SUBMENUS_BY_SCREEN: Partial<Record<MenuScreenId, BotSubmenu
         { id: "scd-4", label: "🔙 بازگشت به کانال", callback: "submenu:back", row: 3, enabled: true },
       ],
     },
+    {
+      id: "sub-ch-groups",
+      triggerCallback: "chcfg:groups",
+      title: "🏷 گروه‌ها و کلیدواژه",
+      message: "🏷 <b>گروه‌های موضوعی و کلیدواژه‌های هدایت خودکار</b>\nاین کانال را در دسته‌هایی مثل «سیاسی» یا «ورزشی» عضو کنید تا با یک کلیک، دستور گروهی یا تاپیک تلگرام هم‌زمان با کانال‌های هم‌گروه منتشر شود:",
+      buttons: [
+        { id: "scg-1", label: "➕ افزودن نام گروه دلخواه", callback: "chgrp:custom", row: 1, enabled: true },
+        { id: "scg-2", label: "🔑 تنظیم کلیدواژه‌های خودکار", callback: "chgrp:keywords", row: 1, enabled: true },
+        { id: "scg-3", label: "🔙 بازگشت به کانال", callback: "submenu:back", row: 2, enabled: true },
+      ],
+    },
   ],
 };
 
@@ -964,9 +1289,34 @@ export function applyDefaultButtonIcons(
       const upgraded = LEGACY_BUTTON_ICON_MAP[trimmed];
       return upgraded ? { ...btn, label: upgraded } : btn;
     });
+    if (id === "main_panel") {
+      const hasRouting = mappedButtons.some((b) => b.callback === "menu:routing");
+      const hasSchedule = mappedButtons.some((b) => b.callback === "menu:schedule");
+      if (!hasRouting) {
+        mappedButtons.push({
+          id: "m-11",
+          label: "🎯 گروه‌ها و هدایت موضوعی",
+          callback: "menu:routing",
+          row: 6,
+          enabled: true,
+        });
+      }
+      if (!hasSchedule) {
+        mappedButtons.push({
+          id: "m-12",
+          label: "⏰ زمان‌بندی و تکرار",
+          callback: "menu:schedule",
+          row: 7,
+          enabled: true,
+        });
+      }
+    }
     if (id === "channel_menu") {
       const hasDelivery = mappedButtons.some((b) => b.callback === "chcfg:delivery");
       const hasTest = mappedButtons.some((b) => b.callback === "chcfg:test_post");
+      const hasGroups = mappedButtons.some((b) => b.callback === "chcfg:groups");
+      const hasHeadline = mappedButtons.some((b) => b.callback === "chcfg:headline");
+      const hasSocial = mappedButtons.some((b) => b.callback === "chcfg:social");
       const backBtn = mappedButtons.find((b) => b.callback === "menu:home");
       if (!hasDelivery) {
         mappedButtons.push({
@@ -986,8 +1336,35 @@ export function applyDefaultButtonIcons(
           enabled: true,
         });
       }
-      if (backBtn && backBtn.row <= 7) {
-        backBtn.row = 8;
+      if (!hasGroups) {
+        mappedButtons.push({
+          id: "c-15",
+          label: "🏷 گروه‌ها و کلیدواژه",
+          callback: "chcfg:groups",
+          row: 8,
+          enabled: true,
+        });
+      }
+      if (!hasHeadline) {
+        mappedButtons.push({
+          id: "c-16",
+          label: "📰 تیتر بولد خط اول",
+          callback: "chcfg:headline",
+          row: 8,
+          enabled: true,
+        });
+      }
+      if (!hasSocial) {
+        mappedButtons.push({
+          id: "c-17",
+          label: "📱 شبکه‌های اجتماعی",
+          callback: "chcfg:social",
+          row: 9,
+          enabled: true,
+        });
+      }
+      if (backBtn && backBtn.row <= 9) {
+        backBtn.row = 10;
       }
     }
     const defaultSubs = DEFAULT_SUBMENUS_BY_SCREEN[id] ?? [];
@@ -1018,12 +1395,36 @@ export function safeTelegramUrl(raw: string): string | null {
   return safeExternalUrl(value);
 }
 
+function isDisallowedPrivateHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
+    return true;
+  }
+  if (h === "::1" || h === "::" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
 export function safeExternalUrl(raw: string): string | null {
   const value = raw.trim();
   if (!value) return null;
   try {
     const parsed = new URL(value);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+    if (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      !isDisallowedPrivateHost(parsed.hostname)
+    ) {
       return parsed.toString();
     }
     return null;
@@ -1035,6 +1436,256 @@ export function safeExternalUrl(raw: string): string | null {
 export function isValidTelegramChatId(raw: string): boolean {
   const value = raw.trim();
   return /^@[a-zA-Z0-9_]{5,32}$/.test(value) || /^-?\d{5,20}$/.test(value);
+}
+
+export function normalizeTopicGroupName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[#!]+/, "")
+    .replace(/\s+/g, " ")
+    .slice(0, 40);
+}
+
+export function normalizeTopicGroupList(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const clean = normalizeTopicGroupName(item);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+export function normalizeRoutingKeywordList(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().replace(/\s+/g, " ").slice(0, 40);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export interface ChannelGroupSummary {
+  name: string;
+  count: number;
+  channelIds: string[];
+}
+
+export function collectChannelGroups(channels: ChannelConfig[]): ChannelGroupSummary[] {
+  const map = new Map<string, { name: string; channelIds: string[] }>();
+  for (const ch of channels) {
+    const groups = normalizeTopicGroupList(ch.topicGroups);
+    for (const g of groups) {
+      const key = g.toLowerCase();
+      const entry = map.get(key) ?? { name: g, channelIds: [] };
+      if (!entry.channelIds.includes(ch.id)) {
+        entry.channelIds.push(ch.id);
+      }
+      map.set(key, entry);
+    }
+  }
+  return Array.from(map.values()).map((entry) => ({
+    name: entry.name,
+    count: entry.channelIds.length,
+    channelIds: entry.channelIds,
+  }));
+}
+
+export function getChannelsForGroup(
+  channels: ChannelConfig[],
+  groupName: string
+): ChannelConfig[] {
+  const target = normalizeTopicGroupName(groupName).toLowerCase();
+  if (!target) return [];
+  return channels.filter((ch) =>
+    normalizeTopicGroupList(ch.topicGroups).some((g) => g.toLowerCase() === target)
+  );
+}
+
+export interface TopicRoutingMatch {
+  source: "forum_topic" | "explicit_tag" | "keyword" | "none";
+  matchedGroups: string[];
+  channels: ChannelConfig[];
+  matchedKeywords: string[];
+  forumBinding?: ForumTopicBinding;
+  cleanedText: string;
+}
+
+function normalizeTagToken(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[#!]+/, "")
+    .replace(/_/g, " ")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+export function matchTopicRouting(options: {
+  rawText: string;
+  channels: ChannelConfig[];
+  forumBindings?: ForumTopicBinding[];
+  chatId?: string | number;
+  threadId?: number;
+}): TopicRoutingMatch {
+  const { rawText, channels, forumBindings = [], chatId, threadId } = options;
+
+  // 1. Telegram Supergroup Forum Topic binding
+  if (chatId !== undefined && chatId !== null && String(chatId).trim() !== "") {
+    const cid = String(chatId).trim();
+    const tid = Number.isFinite(threadId) ? Number(threadId) : 0;
+    const binding = forumBindings.find(
+      (b) => String(b.chatId).trim() === cid && Number(b.threadId || 0) === tid
+    );
+    if (binding) {
+      if (binding.targetType === "reports") {
+        return {
+          source: "forum_topic",
+          matchedGroups: [binding.groupName || "گزارشات ربات"],
+          channels: [],
+          matchedKeywords: [],
+          forumBinding: binding,
+          cleanedText: rawText,
+        };
+      }
+      if (binding.targetType === "channel") {
+        const directChannel = channels.find(
+          (ch) =>
+            (binding.targetChannelId && ch.id === binding.targetChannelId) ||
+            ch.name.trim() === binding.groupName.trim()
+        );
+        return {
+          source: "forum_topic",
+          matchedGroups: [directChannel?.name || binding.groupName],
+          channels: directChannel ? [directChannel] : [],
+          matchedKeywords: [],
+          forumBinding: binding,
+          cleanedText: rawText,
+        };
+      }
+      const groupChannels = getChannelsForGroup(channels, binding.groupName);
+      return {
+        source: "forum_topic",
+        matchedGroups: [binding.groupName],
+        channels: groupChannels,
+        matchedKeywords: [],
+        forumBinding: binding,
+        cleanedText: rawText,
+      };
+    }
+  }
+
+  // 2. Explicit routing directives (!گروه) or group hashtags (#گروه) checked BEFORE cleanup strips hashtags
+  const groups = collectChannelGroups(channels);
+  const groupByToken = new Map<string, string>();
+  for (const g of groups) {
+    groupByToken.set(normalizeTagToken(g.name), g.name);
+  }
+
+  let workingText = rawText;
+  const matchedGroupSet = new Map<string, string>();
+
+  // Standalone directive lines or tokens like !سیاسی or >>ورزشی are stripped after matching
+  const directiveRegex = /(?:^|\s)(?:!|>>)([\p{L}\p{N}_]{2,40})(?=\s|$)/gu;
+  workingText = workingText.replace(directiveRegex, (full, token: string) => {
+    const found = groupByToken.get(normalizeTagToken(token));
+    if (found) {
+      matchedGroupSet.set(found.toLowerCase(), found);
+      return "";
+    }
+    return full;
+  });
+  workingText = workingText.replace(/[ \t]{2,}/g, " ").replace(/^\s+|\s+$/g, "");
+
+  // Hashtag matching (#سیاسی, #اخبار_ورزشی) — kept in text for normal cleanup rules to govern
+  const hashtagRegex = /#([\p{L}\p{N}_]{2,40})/gu;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = hashtagRegex.exec(rawText)) !== null) {
+    const found = groupByToken.get(normalizeTagToken(tagMatch[1]));
+    if (found) {
+      matchedGroupSet.set(found.toLowerCase(), found);
+    }
+  }
+
+  if (matchedGroupSet.size > 0) {
+    const matchedGroups = Array.from(matchedGroupSet.values());
+    const channelMap = new Map<string, ChannelConfig>();
+    for (const grp of matchedGroups) {
+      for (const ch of getChannelsForGroup(channels, grp)) {
+        channelMap.set(ch.id, ch);
+      }
+    }
+    return {
+      source: "explicit_tag",
+      matchedGroups,
+      channels: Array.from(channelMap.values()),
+      matchedKeywords: [],
+      cleanedText: workingText,
+    };
+  }
+
+  // 3. Per-channel auto-routing keywords (case-insensitive substring match)
+  const lowerText = rawText.toLowerCase();
+  if (lowerText.trim()) {
+    const channelMap = new Map<string, ChannelConfig>();
+    const kwMatched = new Set<string>();
+    const grpMatched = new Map<string, string>();
+
+    for (const ch of channels) {
+      const keywords = normalizeRoutingKeywordList(ch.routingKeywords);
+      let hit = false;
+      for (const kw of keywords) {
+        if (lowerText.includes(kw.toLowerCase())) {
+          kwMatched.add(kw);
+          hit = true;
+        }
+      }
+      if (hit) {
+        channelMap.set(ch.id, ch);
+        for (const g of normalizeTopicGroupList(ch.topicGroups)) {
+          grpMatched.set(g.toLowerCase(), g);
+        }
+      }
+    }
+
+    if (channelMap.size > 0) {
+      const matchedGroups = Array.from(grpMatched.values());
+      for (const grp of matchedGroups) {
+        for (const ch of getChannelsForGroup(channels, grp)) {
+          channelMap.set(ch.id, ch);
+        }
+      }
+      return {
+        source: "keyword",
+        matchedGroups,
+        channels: Array.from(channelMap.values()),
+        matchedKeywords: Array.from(kwMatched),
+        cleanedText: rawText,
+      };
+    }
+  }
+
+  return {
+    source: "none",
+    matchedGroups: [],
+    channels: [],
+    matchedKeywords: [],
+    cleanedText: rawText,
+  };
 }
 
 function applyPattern(
@@ -1076,12 +1727,30 @@ function escapeRegexLiteral(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+export function applyBoldFirstLine(text: string): { text: string; applied: boolean } {
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const plain = stripHtmlTags(line).trim();
+    if (!plain) continue;
+    if (/^\s*<(?:b|strong)\b[^>]*>[\s\S]*<\/(?:b|strong)>\s*$/i.test(line)) {
+      return { text, applied: false };
+    }
+    const cleanInside = line.replace(/<\/?(?:b|strong)\b[^>]*>/gi, "").trim();
+    if (!cleanInside) return { text, applied: false };
+    lines[i] = `<b>${cleanInside}</b>`;
+    return { text: lines.join("\n"), applied: true };
+  }
+  return { text, applied: false };
+}
+
 export function formatCaption(options: {
   rawText: string;
   channel: ChannelConfig;
   defaultChannelSignature: string;
-  messenger: MessengerKey;
+  messenger: ExtendedMessengerKey;
   hasMedia: boolean;
+  boldFirstLine?: boolean;
 }): FormatResult {
   const { channel, defaultChannelSignature, messenger, hasMedia } = options;
   const applied = new Set<string>();
@@ -1199,6 +1868,18 @@ export function formatCaption(options: {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
+  const shouldBoldFirstLine =
+    typeof options.boldFirstLine === "boolean"
+      ? options.boldFirstLine
+      : channel.boldFirstLine !== false;
+  if (shouldBoldFirstLine && text) {
+    const bolded = applyBoldFirstLine(text);
+    text = bolded.text;
+    if (bolded.applied) {
+      applied.add("تیتر بولد خط اول");
+    }
+  }
+
   const signature = (
     channel.useDefaultSignature ? defaultChannelSignature : channel.signature
   ).trim();
@@ -1251,7 +1932,8 @@ export function formatCaption(options: {
   }
 
   let parseMode: "HTML" | "plain" = "HTML";
-  if (messenger === "rubika" && hasMedia) {
+  const isSocial = (SOCIAL_PLATFORMS as readonly string[]).includes(messenger);
+  if ((messenger === "rubika" && hasMedia) || isSocial) {
     text = text.replace(
       /<a\s+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
       "$2 ($1)"

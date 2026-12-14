@@ -24,6 +24,12 @@ export interface Settings {
   eitaaBotToken: string;
   soroushBotToken: string;
   igapBotToken: string;
+  instagramAccessToken: string;
+  youtubeAccessToken: string;
+  aparatApiToken: string;
+  tiktokAccessToken: string;
+  twitterBearerToken: string;
+  virastyApiToken: string;
   supportUsername: string;
   announcementChannelUsername: string;
   defaultChannelSignature: string;
@@ -106,6 +112,12 @@ export function loadSettings(): Settings {
     eitaaBotToken: process.env.EITAA_BOT_TOKEN || "",
     soroushBotToken: process.env.SOROUSH_BOT_TOKEN || "",
     igapBotToken: process.env.IGAP_BOT_TOKEN || "",
+    instagramAccessToken: process.env.INSTAGRAM_ACCESS_TOKEN || "",
+    youtubeAccessToken: process.env.YOUTUBE_ACCESS_TOKEN || "",
+    aparatApiToken: process.env.APARAT_API_TOKEN || "",
+    tiktokAccessToken: process.env.TIKTOK_ACCESS_TOKEN || "",
+    twitterBearerToken: process.env.TWITTER_BEARER_TOKEN || "",
+    virastyApiToken: process.env.VIRASTY_API_TOKEN || "",
     supportUsername: process.env.SUPPORT_USERNAME || "",
     announcementChannelUsername: process.env.ANNOUNCEMENT_CHANNEL_USERNAME || "",
     defaultChannelSignature: process.env.DEFAULT_CHANNEL_SIGNATURE || "",

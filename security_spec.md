@@ -9,7 +9,7 @@
 6. All `createdAt` fields equal `request.time` on creation and are immutable on update; `updatedAt` equals `request.time`.
 7. Posts marked `status: "DELETED"` and subscription requests marked `APPROVED` or `REJECTED` are terminal states locked against non-admin updates.
 8. Global configuration (`/platform/config`, `/platformScreens/{screenId}`, `/forceSubChannels/{channelId}`, `/plans/{planId}`) is writable exclusively by verified platform admins.
-9. Every string enforces `.size()` limits; arrays enforce `.size() <= MAX` plus first-element type validation.
+9. Every string enforces `.size()` limits; arrays enforce `.size() <= MAX` plus first-element type validation (`topicGroups <= 10`, `routingKeywords <= 20`, `topicForumBindings <= 80`).
 10. List queries evaluate `resource.data.ownerId == request.auth.uid` (or `isAdmin()`), never trusting client filtering alone.
 
 ## Dirty Dozen Adversarial Payloads (All Expected: PERMISSION_DENIED)

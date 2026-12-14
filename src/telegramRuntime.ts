@@ -5,42 +5,61 @@ import { fileURLToPath } from "node:url";
 import { INSECURE_SECRET_VALUES, settings } from "./config.js";
 import {
   applyChannelWatermarkToMedia,
+  decodeDataUrlBuffer,
+  resolveMediaBuffer,
   type MediaBufferInput,
 } from "./mediaWatermark.js";
 import {
   applyDefaultButtonIcons,
   CHANNEL_FONT_LABELS,
+  collectChannelGroups,
   createDefaultChannel,
   createDefaultStudioConfig,
   DEFAULT_BOT_USERNAME,
+  DEFAULT_TOPIC_GROUP_PRESETS,
   DOMESTIC_GUIDE_MAP,
   DOMESTIC_MESSENGER_GUIDES,
   DOMESTIC_MESSENGERS,
   formatCaption,
+  getChannelsForGroup,
   groupButtonsByRow,
   isValidTelegramChatId,
   isValidWatermarkImageUrl,
+  matchTopicRouting,
   MEDIA_POSITION_LABELS,
   NAMED_RULE_META,
+  normalizeRoutingKeywordList,
+  normalizeTopicGroupList,
+  normalizeTopicGroupName,
   QUEUE_MODE_LABELS,
   resolveWatermarkPosition,
   safeExternalUrl,
   safeTelegramUrl,
   SCREEN_ORDER,
   SIGNATURE_POSITION_LABELS,
+  SOCIAL_GUIDE_MAP,
+  SOCIAL_PLATFORM_GUIDES,
+  SOCIAL_PLATFORMS,
   SUPER_ADMIN_EMAIL,
+  TOPIC_ROUTING_MODE_LABELS,
   WATERMARK_POSITION_LABELS,
   type BotButtonItem,
   type BotSubmenuConfig,
   type ChannelConfig,
   type ChannelFontPreset,
   type DomesticMessengerKey,
+  type ForumTopicBinding,
+  type ForumTopicTargetType,
   type MediaPosition,
   type MenuScreenId,
   type NamedRuleKey,
   type QueueMode,
+  type ScheduleKind,
+  type ScheduledPublishJobSummary,
   type SignaturePosition,
+  type SocialPlatformKey,
   type StudioConfig,
+  type TopicRoutingMode,
   type WatermarkPosition,
 } from "./shared/studio.js";
 
@@ -55,7 +74,7 @@ export interface BotRuntimeEvent {
 
 export interface RuntimeRelayOutcome {
   messenger: string;
-  key?: DomesticMessengerKey;
+  key?: DomesticMessengerKey | SocialPlatformKey;
   ok: boolean;
   detail: string;
 }
@@ -78,11 +97,16 @@ export type ReportRangeKey = "today" | "7d" | "30d" | "all";
 
 type PendingBotAction =
   | { type: "add_channel" }
+  | { type: "add_channel_group"; channelId: string }
+  | { type: "edit_channel_keywords"; channelId: string }
   | { type: "edit_channel_signature"; channelId: string }
   | { type: "edit_channel_watermark"; channelId: string }
   | { type: "edit_channel_watermark_image"; channelId: string }
   | { type: "add_custom_rule"; channelId: string }
   | { type: "edit_relay_target"; channelId: string; messenger: DomesticMessengerKey }
+  | { type: "edit_social_target"; channelId: string; platform: SocialPlatformKey }
+  | { type: "setup_forum_group" }
+  | { type: "create_delayed_post"; kind: "delay" | "recurring" }
   | { type: "rename_workspace" }
   | { type: "edit_default_signature" };
 
@@ -91,6 +115,18 @@ interface TelegramUserSession {
   workspaceName: string;
   selectedChannelId: string | null;
   pendingAction: PendingBotAction | null;
+  routingMode?: TopicRoutingMode;
+  activeGroupName?: string;
+}
+
+interface PendingPublishPick {
+  id: string;
+  userId: number;
+  chatId: number;
+  messageId: number;
+  rawText: string;
+  inboundMedia?: InboundMedia;
+  createdAt: number;
 }
 
 interface TelegramApiResponse<T = unknown> {
@@ -122,10 +158,17 @@ const projectRoot = path.resolve(
 );
 const RUNTIME_STORE_FILE = path.join(projectRoot, "data", "bot-runtime.json");
 const RELAY_SECRETS_FILE = path.join(projectRoot, "data", "relay-secrets.json");
+const SOCIAL_SECRETS_FILE = path.join(projectRoot, "data", "social-secrets.json");
+const SCHEDULER_FILE = path.join(projectRoot, "data", "scheduled-jobs.json");
 
 interface RelaySecretsStore {
   tokens: Partial<Record<DomesticMessengerKey, string>>;
   relayUrls: Partial<Record<DomesticMessengerKey, string>>;
+}
+
+interface SocialSecretsStore {
+  tokens: Partial<Record<SocialPlatformKey, string>>;
+  relayUrls: Partial<Record<SocialPlatformKey, string>>;
 }
 
 function loadRelaySecrets(): RelaySecretsStore {
@@ -143,7 +186,23 @@ function loadRelaySecrets(): RelaySecretsStore {
   return { tokens: {}, relayUrls: {} };
 }
 
+function loadSocialSecrets(): SocialSecretsStore {
+  try {
+    if (fs.existsSync(SOCIAL_SECRETS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SOCIAL_SECRETS_FILE, "utf8")) as Partial<SocialSecretsStore>;
+      return {
+        tokens: parsed.tokens ?? {},
+        relayUrls: parsed.relayUrls ?? {},
+      };
+    }
+  } catch {
+    // Ignore malformed file and reset in memory.
+  }
+  return { tokens: {}, relayUrls: {} };
+}
+
 let relaySecrets: RelaySecretsStore = loadRelaySecrets();
+let socialSecrets: SocialSecretsStore = loadSocialSecrets();
 
 function persistRelaySecrets(): void {
   try {
@@ -153,6 +212,17 @@ function persistRelaySecrets(): void {
     fs.renameSync(tmpFile, RELAY_SECRETS_FILE);
   } catch (err) {
     console.warn("[dastyar] Failed to persist relay secrets:", err);
+  }
+}
+
+function persistSocialSecrets(): void {
+  try {
+    fs.mkdirSync(path.dirname(SOCIAL_SECRETS_FILE), { recursive: true });
+    const tmpFile = `${SOCIAL_SECRETS_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(socialSecrets), "utf8");
+    fs.renameSync(tmpFile, SOCIAL_SECRETS_FILE);
+  } catch (err) {
+    console.warn("[dastyar] Failed to persist social secrets:", err);
   }
 }
 
@@ -171,9 +241,35 @@ function getEnvRelayToken(key: DomesticMessengerKey): string {
   }
 }
 
+function getEnvSocialToken(key: SocialPlatformKey): string {
+  switch (key) {
+    case "instagram":
+      return settings.instagramAccessToken.trim();
+    case "youtube":
+      return settings.youtubeAccessToken.trim();
+    case "aparat":
+      return settings.aparatApiToken.trim();
+    case "tiktok":
+      return settings.tiktokAccessToken.trim();
+    case "twitter":
+      return settings.twitterBearerToken.trim();
+    case "virasty":
+      return settings.virastyApiToken.trim();
+  }
+}
+
 export function getEffectiveRelayToken(key: DomesticMessengerKey): string {
   const panelToken = (relaySecrets.tokens[key] || "").trim();
   return panelToken || getEnvRelayToken(key);
+}
+
+export function getEffectiveSocialToken(key: SocialPlatformKey): string {
+  const panelToken = (socialSecrets.tokens[key] || "").trim();
+  return panelToken || getEnvSocialToken(key);
+}
+
+export function getSocialTokenConfigured(key: SocialPlatformKey): boolean {
+  return getEffectiveSocialToken(key).length > 0;
 }
 
 export function getEffectiveRelayUrl(key: DomesticMessengerKey): string {
@@ -214,6 +310,22 @@ export function getRelayCredentialsSummary(): Record<DomesticMessengerKey, Relay
   return result;
 }
 
+export function getSocialCredentialsSummary(): Record<SocialPlatformKey, RelayCredentialStatus> {
+  const result = {} as Record<SocialPlatformKey, RelayCredentialStatus>;
+  for (const key of SOCIAL_PLATFORMS) {
+    const panelToken = (socialSecrets.tokens[key] || "").trim();
+    const envToken = getEnvSocialToken(key);
+    const activeToken = panelToken || envToken;
+    result[key] = {
+      configured: activeToken.length > 0,
+      source: panelToken ? "panel" : envToken ? "env" : "none",
+      maskedHint: maskTokenHint(activeToken),
+      relayUrl: (socialSecrets.relayUrls[key] || "").trim(),
+    };
+  }
+  return result;
+}
+
 export function setRelayCredentials(
   key: DomesticMessengerKey,
   patch: { token?: string; clearToken?: boolean; relayUrl?: string }
@@ -238,19 +350,112 @@ export function setRelayCredentials(
   return getRelayCredentialsSummary()[key];
 }
 
+export function setSocialCredentials(
+  key: SocialPlatformKey,
+  patch: { token?: string; clearToken?: boolean; relayUrl?: string }
+): RelayCredentialStatus {
+  if (patch.clearToken) {
+    delete socialSecrets.tokens[key];
+  } else if (typeof patch.token === "string" && patch.token.trim().length > 0) {
+    socialSecrets.tokens[key] = patch.token.trim().slice(0, 500);
+  }
+  if (typeof patch.relayUrl === "string") {
+    const trimmedUrl = patch.relayUrl.trim();
+    if (!trimmedUrl) {
+      delete socialSecrets.relayUrls[key];
+    } else {
+      const verified = safeExternalUrl(trimmedUrl);
+      if (verified) {
+        socialSecrets.relayUrls[key] = verified.replace(/\/+$/, "").slice(0, 300);
+      }
+    }
+  }
+  persistSocialSecrets();
+  return getSocialCredentialsSummary()[key];
+}
+
 const sessions = new Map<number, TelegramUserSession>();
+const pendingPublishPicks = new Map<string, PendingPublishPick>();
+const PENDING_PICK_TTL_MS = 10 * 60 * 1000;
 const runtimeEvents: BotRuntimeEvent[] = [];
 const runtimePublications: RuntimePublicationRecord[] = [];
+
+function sanitizeForumBindings(list: unknown): ForumTopicBinding[] {
+  if (!Array.isArray(list)) return [];
+  const out: ForumTopicBinding[] = [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const chatId = typeof item.chatId === "string" ? item.chatId.trim().slice(0, 64) : "";
+    const groupName =
+      typeof item.groupName === "string" ? normalizeTopicGroupName(item.groupName) : "";
+    if (!chatId || !groupName) continue;
+    const threadId = Number.isFinite(Number(item.threadId))
+      ? Math.max(0, Math.floor(Number(item.threadId)))
+      : 0;
+    const key = `${chatId}:${threadId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const targetType: ForumTopicTargetType =
+      item.targetType === "channel" || item.targetType === "reports" ? item.targetType : "group";
+    const targetChannelId =
+      typeof item.targetChannelId === "string" && item.targetChannelId.trim()
+        ? item.targetChannelId.trim().slice(0, 128)
+        : undefined;
+    out.push({
+      id:
+        typeof item.id === "string" && item.id.trim()
+          ? item.id.trim().slice(0, 48)
+          : `ft-${Date.now().toString(36)}-${out.length}`,
+      chatId,
+      chatTitle:
+        typeof item.chatTitle === "string" && item.chatTitle.trim()
+          ? item.chatTitle.trim().slice(0, 100)
+          : chatId,
+      threadId,
+      topicTitle:
+        typeof item.topicTitle === "string" && item.topicTitle.trim()
+          ? item.topicTitle.trim().slice(0, 80)
+          : `تاپیک ${threadId}`,
+      groupName,
+      targetType,
+      ...(targetChannelId ? { targetChannelId } : {}),
+    });
+    if (out.length >= 80) break;
+  }
+  return out;
+}
 
 function sanitizeRuntimeConfig(cfg: StudioConfig): StudioConfig {
   const base = createDefaultStudioConfig();
   const safeChannels = Array.isArray(cfg.channels)
-    ? cfg.channels.filter((c) => c && c.chatId !== "@akhbarefarsi_demo")
+    ? cfg.channels
+        .filter((c) => c && c.chatId !== "@akhbarefarsi_demo")
+        .map((c) => {
+          const def = createDefaultChannel(c.id, c.name, c.chatId, c.isDefault);
+          return {
+            ...def,
+            ...c,
+            boldFirstLine: c.boldFirstLine !== false,
+            topicGroups: normalizeTopicGroupList(c.topicGroups),
+            routingKeywords: normalizeRoutingKeywordList(c.routingKeywords),
+            socialRelays: {
+              ...def.socialRelays!,
+              ...(c.socialRelays ?? {}),
+            },
+          };
+        })
     : [];
   return {
     ...base,
     ...cfg,
+    socialModules: {
+      ...base.socialModules!,
+      ...(cfg.socialModules ?? {}),
+    },
     channels: safeChannels,
+    topicForumBindings: sanitizeForumBindings(cfg.topicForumBindings),
     screens: applyDefaultButtonIcons(cfg.screens ?? base.screens),
   };
 }
@@ -306,9 +511,24 @@ export function getRuntimeConfig(): StudioConfig {
   return runtimeConfig;
 }
 
-export function setRuntimeConfig(next: StudioConfig): void {
-  runtimeConfig = sanitizeRuntimeConfig(next);
+export function setRuntimeConfig(
+  next: StudioConfig,
+  options?: { replaceForumBindings?: boolean }
+): void {
+  const sanitized = sanitizeRuntimeConfig(next);
+  if (!options?.replaceForumBindings) {
+    const merged = sanitizeForumBindings([
+      ...(runtimeConfig.topicForumBindings ?? []),
+      ...(sanitized.topicForumBindings ?? []),
+    ]);
+    sanitized.topicForumBindings = merged;
+  }
+  runtimeConfig = sanitized;
   persistRuntimeConfig();
+}
+
+export function getForumTopicBindings(): ForumTopicBinding[] {
+  return runtimeConfig.topicForumBindings ?? [];
 }
 
 export function resetRuntimeConfig(): StudioConfig {
@@ -387,9 +607,10 @@ export function getRuntimeReportSummary(range: ReportRangeKey = "all") {
     for (const r of pub.relays) {
       if (r.ok) relayOkTotal += 1;
       else relayFailTotal += 1;
-      if (r.key && relayStats[r.key]) {
-        if (r.ok) relayStats[r.key].ok += 1;
-        else relayStats[r.key].failed += 1;
+      if (r.key && (DOMESTIC_MESSENGERS as readonly string[]).includes(r.key)) {
+        const dmKey = r.key as DomesticMessengerKey;
+        if (r.ok) relayStats[dmKey].ok += 1;
+        else relayStats[dmKey].failed += 1;
       }
     }
   }
@@ -507,8 +728,17 @@ export async function syncTelegramBotCommands(): Promise<boolean> {
       { command: "start", description: "🚀 شروع و ورود به ربات" },
       { command: "menu", description: "🏠 منوی اصلی مدیریت" },
       { command: "channels", description: "📡 مدیریت کانال‌های متصل" },
-      { command: "messengers", description: "🌐 پیام‌رسان‌های داخلی و راهنما" },
+      { command: "mode", description: "🎯 تغییر حالت ارسال چندکاناله و موضوعی" },
+      { command: "topics", description: "💬 تاپیک‌های گروه متصل (Forum)" },
+      { command: "setupgroup", description: "🪄 ساخت خودکار همه تاپیک‌ها در گروه" },
+      { command: "bindtopic", description: "🔗 اتصال تاپیک گروه به دسته موضوعی" },
+      { command: "unbindtopic", description: "🔓 قطع اتصال تاپیک فعلی" },
+      { command: "schedule", description: "⏰ صف پیام‌های زمان‌دار و تکرارشونده" },
+      { command: "delay", description: "⏱ ارسال پیام با تاخیر (دقیقه | متن)" },
+      { command: "repeat", description: "🔁 ایجاد پیام تکرارشونده (دقیقه | متن)" },
+      { command: "messengers", description: "🌐 پیام‌رسان‌های داخلی و شبکه‌ها" },
       { command: "reports", description: "📊 گزارش‌ها و آمار انتشار" },
+      { command: "status", description: "🩺 وضعیت سلامت ربات (در تاپیک گزارش)" },
       { command: "help", description: "📖 راهنمای سریع راه‌اندازی" },
       { command: "myid", description: "🪪 دریافت شناسه عددی تلگرام" },
       { command: "admin", description: "🛡 پنل مدیریت کل (مدیر کل)" },
@@ -642,6 +872,7 @@ export interface MediaSendOptions {
   disableNotification?: boolean;
   disableWebPagePreview?: boolean;
   replyToMessageId?: number;
+  messageThreadId?: number;
   inlineKeyboard?: OutboundInlineButton[][];
 }
 
@@ -675,6 +906,10 @@ export async function sendTelegramMediaPost(
   const caption = opts.caption.trim();
   const supportsCaptionAbove = opts.mediaType !== "document";
   const showCaptionAbove = supportsCaptionAbove && opts.mediaPosition === "bottom";
+  const threadId =
+    typeof opts.messageThreadId === "number" && opts.messageThreadId > 0
+      ? opts.messageThreadId
+      : undefined;
 
   const sendSingleMedia = async (
     attachedCaption: string,
@@ -698,6 +933,7 @@ export async function sendTelegramMediaPost(
     if (uploadBlob) {
       const form = new FormData();
       form.append("chat_id", String(opts.chatId));
+      if (threadId) form.append("message_thread_id", String(threadId));
       form.append(fieldName, uploadBlob.blob, uploadBlob.filename);
       if (attachedCaption) {
         form.append("caption", attachedCaption);
@@ -725,6 +961,7 @@ export async function sendTelegramMediaPost(
       method,
       {
         chat_id: opts.chatId,
+        message_thread_id: threadId,
         [fieldName]: opts.mediaSource,
         caption: attachedCaption || undefined,
         parse_mode: attachedCaption && opts.parseMode !== "plain" ? "HTML" : undefined,
@@ -750,6 +987,7 @@ export async function sendTelegramMediaPost(
       "sendMessage",
       {
         chat_id: opts.chatId,
+        message_thread_id: threadId,
         text: caption.slice(0, 4096),
         parse_mode: opts.parseMode !== "plain" ? "HTML" : undefined,
         disable_notification: Boolean(opts.disableNotification),
@@ -766,6 +1004,7 @@ export async function sendTelegramMediaPost(
   if (!mediaRes.ok) return mediaRes;
   await callTelegramApi("sendMessage", {
     chat_id: opts.chatId,
+    message_thread_id: threadId,
     text: caption.slice(0, 4096),
     parse_mode: opts.parseMode !== "plain" ? "HTML" : undefined,
     disable_notification: Boolean(opts.disableNotification),
@@ -1023,10 +1262,952 @@ export async function testDomesticRelayConnection(options: {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Social & Video Platform Connectors (Instagram, YouTube, Aparat, TikTok, X, Virasty)
+// ---------------------------------------------------------------------------
+function truncateForTwitter(rawPlain: string): string {
+  const normalized = rawPlain.replace(/\n{3,}/g, "\n\n").trim();
+  if (normalized.length <= 280) return normalized;
+  return `${normalized.slice(0, 277).trimEnd()}…`;
+}
+
+async function sendToSingleSocialPlatform(options: {
+  key: SocialPlatformKey;
+  target: string;
+  text: string;
+  titleLine: string;
+  mediaKind?: "photo" | "video" | "animation" | "document";
+  mediaBuffer?: MediaBufferAttachment;
+  mediaUrl?: string;
+}): Promise<RuntimeRelayOutcome> {
+  const { key, target, text, titleLine, mediaKind, mediaBuffer, mediaUrl } = options;
+  const guide = SOCIAL_GUIDE_MAP[key];
+  const label = guide?.nameFa || key;
+  const token = getEffectiveSocialToken(key);
+  const customWorkerUrl = (socialSecrets.relayUrls[key] || "").trim();
+
+  if (guide.requiresMedia === "video" && mediaKind !== "video") {
+    return {
+      key,
+      messenger: label,
+      ok: false,
+      detail: `${label} فقط محتوای ویدیویی می‌پذیرد (ویدیو ضمیمه نشده است).`,
+    };
+  }
+  if (guide.requiresMedia === "photo_or_video" && mediaKind !== "photo" && mediaKind !== "video") {
+    return {
+      key,
+      messenger: label,
+      ok: false,
+      detail: `${label} بدون عکس یا ویدیو امکان انتشار متن خالی ندارد.`,
+    };
+  }
+
+  if (customWorkerUrl) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20_000);
+      const payload: Record<string, unknown> = {
+        platform: key,
+        token,
+        target: target.trim(),
+        title: titleLine,
+        text: key === "twitter" ? truncateForTwitter(text) : text.slice(0, guide.maxTextLength),
+        mediaUrl: mediaUrl && safeExternalUrl(mediaUrl) ? mediaUrl : undefined,
+      };
+      if (mediaBuffer && mediaBuffer.buffer.length <= 4 * 1024 * 1024) {
+        payload.mediaType = mediaKind || "photo";
+        payload.mediaFilename = mediaBuffer.filename;
+        payload.mediaMime = mediaBuffer.mime;
+        payload.mediaBase64 = mediaBuffer.buffer.toString("base64");
+      }
+      const res = await fetch(customWorkerUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      return {
+        key,
+        messenger: label,
+        ok: res.ok,
+        detail: res.ok ? "منتشر شد" : `خطای Worker (${res.status})`,
+      };
+    } catch {
+      return {
+        key,
+        messenger: label,
+        ok: false,
+        detail: "خطای ارتباط با Worker پلتفرم",
+      };
+    }
+  }
+
+  if (!token) {
+    return {
+      key,
+      messenger: label,
+      ok: false,
+      detail: `توکن (${guide.envName}) یا Worker URL تنظیم نشده است.`,
+    };
+  }
+
+  if (key === "twitter") {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      const tweetText = truncateForTwitter(text);
+      const res = await fetch("https://api.x.com/2/tweets", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ text: tweetText }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      return {
+        key,
+        messenger: label,
+        ok: res.ok,
+        detail: res.ok ? "توییت ارسال شد" : `خطای X API (${res.status})`,
+      };
+    } catch {
+      return { key, messenger: label, ok: false, detail: "خطای ارتباط با X API" };
+    }
+  }
+
+  if (key === "instagram") {
+    const publicMedia = mediaUrl && safeExternalUrl(mediaUrl);
+    if (!publicMedia) {
+      return {
+        key,
+        messenger: label,
+        ok: false,
+        detail: "برای Graph API مستقیم اینستاگرام بدون Worker، نشانی عمومی https رسانه لازم است.",
+      };
+    }
+    try {
+      const igUserId = encodeURIComponent(target.replace(/^@/, "").trim());
+      const createRes = await fetch(`https://graph.facebook.com/v20.0/${igUserId}/media`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(mediaKind === "video"
+            ? { media_type: "REELS", video_url: publicMedia }
+            : { image_url: publicMedia }),
+          caption: text.slice(0, 2200),
+          access_token: token,
+        }),
+      });
+      const createData = (await createRes.json()) as { id?: string; error?: { message?: string } };
+      if (!createRes.ok || !createData.id) {
+        return {
+          key,
+          messenger: label,
+          ok: false,
+          detail: createData.error?.message || `خطای Meta (${createRes.status})`,
+        };
+      }
+      const pubRes = await fetch(`https://graph.facebook.com/v20.0/${igUserId}/media_publish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          creation_id: createData.id,
+          access_token: token,
+        }),
+      });
+      return {
+        key,
+        messenger: label,
+        ok: pubRes.ok,
+        detail: pubRes.ok ? "در اینستاگرام منتشر شد" : `خطای انتشار Meta (${pubRes.status})`,
+      };
+    } catch {
+      return { key, messenger: label, ok: false, detail: "خطای ارتباط با Meta Graph API" };
+    }
+  }
+
+  // YouTube / Aparat / TikTok / Virasty require an upload Worker URL alongside token for multipart/OAuth upload orchestration
+  return {
+    key,
+    messenger: label,
+    ok: false,
+    detail: `برای آپلود ${mediaKind === "video" ? "ویدیو" : "پست"} به ${label}، آدرس Worker واسط را هم ثبت کنید.`,
+  };
+}
+
+export async function dispatchSocialRelays(options: {
+  rawText: string;
+  hasMedia: boolean;
+  channel: StudioConfig["channels"][number];
+  defaultSignature: string;
+  mediaKind?: "photo" | "video" | "animation" | "document";
+  mediaBuffer?: MediaBufferAttachment;
+  mediaUrl?: string;
+  boldFirstLine?: boolean;
+}): Promise<RuntimeRelayOutcome[]> {
+  const { rawText, hasMedia, channel, defaultSignature, mediaKind, mediaBuffer, mediaUrl, boldFirstLine } =
+    options;
+  const results: RuntimeRelayOutcome[] = [];
+  const socialMods = runtimeConfig.socialModules ?? createDefaultStudioConfig().socialModules!;
+  const relays = channel.socialRelays;
+  if (!relays) return results;
+
+  for (const key of SOCIAL_PLATFORMS) {
+    const cfg = relays[key];
+    if (!socialMods[key] || !cfg?.enabled || !cfg.target.trim()) continue;
+    const formatted = formatCaption({
+      rawText,
+      channel,
+      defaultChannelSignature: defaultSignature,
+      messenger: key,
+      hasMedia,
+      boldFirstLine,
+    });
+    const firstNonEmpty =
+      formatted.output
+        .split("\n")
+        .map((l) => l.trim())
+        .find((l) => l.length > 0) || channel.name;
+    const outcome = await sendToSingleSocialPlatform({
+      key,
+      target: cfg.target.trim(),
+      text: formatted.output,
+      titleLine: firstNonEmpty.slice(0, 100),
+      mediaKind,
+      mediaBuffer,
+      mediaUrl,
+    });
+    results.push(outcome);
+  }
+
+  return results;
+}
+
+export async function testSocialConnection(options: {
+  key: SocialPlatformKey;
+  target: string;
+}): Promise<RuntimeRelayOutcome> {
+  const { key, target } = options;
+  const guide = SOCIAL_GUIDE_MAP[key];
+  const token = getEffectiveSocialToken(key);
+  const customWorkerUrl = (socialSecrets.relayUrls[key] || "").trim();
+
+  if (!token && !customWorkerUrl) {
+    return {
+      key,
+      messenger: guide.nameFa,
+      ok: false,
+      detail: `توکن (${guide.envName}) یا Worker URL تنظیم نشده است.`,
+    };
+  }
+
+  if (customWorkerUrl) {
+    try {
+      const res = await fetch(customWorkerUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform: key,
+          action: "ping",
+          token,
+          target: target.trim(),
+        }),
+      });
+      return {
+        key,
+        messenger: guide.nameFa,
+        ok: res.ok,
+        detail: res.ok ? "Worker در دسترس و آماده است" : `پاسخ ناموفق Worker (${res.status})`,
+      };
+    } catch {
+      return { key, messenger: guide.nameFa, ok: false, detail: "اتصال به Worker ناموفق بود." };
+    }
+  }
+
+  if (key === "instagram" && token) {
+    try {
+      const igUserId = encodeURIComponent(target.replace(/^@/, "").trim());
+      const res = await fetch(
+        `https://graph.facebook.com/v20.0/${igUserId}?fields=id,username&access_token=${encodeURIComponent(token)}`
+      );
+      const data = (await res.json()) as { id?: string; username?: string; error?: { message?: string } };
+      return {
+        key,
+        messenger: guide.nameFa,
+        ok: Boolean(res.ok && data.id),
+        detail:
+          res.ok && data.id
+            ? `متصل به اکانت @${data.username || data.id}`
+            : data.error?.message || `خطای Meta (${res.status})`,
+      };
+    } catch {
+      return { key, messenger: guide.nameFa, ok: false, detail: "خطای ارتباط با Meta Graph API" };
+    }
+  }
+
+  if (key === "twitter" && token) {
+    try {
+      const res = await fetch("https://api.x.com/2/users/me", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      return {
+        key,
+        messenger: guide.nameFa,
+        ok: res.ok,
+        detail: res.ok ? "توکن X API معتبر است" : `خطای احراز هویت X API (${res.status})`,
+      };
+    } catch {
+      return { key, messenger: guide.nameFa, ok: false, detail: "خطای ارتباط با X API" };
+    }
+  }
+
+  return {
+    key,
+    messenger: guide.nameFa,
+    ok: true,
+    detail: `توکن ثبت شده است (برای انتشار واقعی ${guide.requiresMedia !== "none" ? "ویدیو/رسانه و " : ""}Worker را نیز تنظیم کنید).`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Automated Reports Topic Notifier + Group Forum Topics Auto-Builder
+// ---------------------------------------------------------------------------
+const reportNotifyCooldowns = new Map<string, number>();
+const REPORT_COOLDOWN_MS = 5 * 60 * 1000;
+
+export async function notifyReportsTopics(options: {
+  category: "publish" | "relay" | "polling" | "scheduler" | "runtime";
+  title: string;
+  detail: string;
+}): Promise<void> {
+  const { category, title, detail } = options;
+  const reportBindings = getForumTopicBindings().filter((b) => b.targetType === "reports");
+  if (reportBindings.length === 0 || !settings.telegramBotToken.trim()) return;
+
+  const dedupeKey = `${category}:${title}:${detail.slice(0, 80)}`;
+  const now = Date.now();
+  const lastAt = reportNotifyCooldowns.get(dedupeKey) ?? 0;
+  if (now - lastAt < REPORT_COOLDOWN_MS) return;
+  reportNotifyCooldowns.set(dedupeKey, now);
+  if (reportNotifyCooldowns.size > 120) {
+    const firstKey = reportNotifyCooldowns.keys().next().value;
+    if (firstKey) reportNotifyCooldowns.delete(firstKey);
+  }
+
+  const timeStr = new Date().toLocaleString("fa-IR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    month: "short",
+    day: "numeric",
+  });
+  const text = [
+    `🩺 <b>گزارش خطای ربات — ${escapeHtml(title)}</b>`,
+    `• بخش: <code>${escapeHtml(category)}</code> · زمان: <b>${escapeHtml(timeStr)}</b>`,
+    `• جزئیات: <code>${escapeHtml(detail.slice(0, 500))}</code>`,
+  ].join("\n");
+
+  for (const b of reportBindings) {
+    await callTelegramApi(
+      "sendMessage",
+      {
+        chat_id: b.chatId,
+        message_thread_id: b.threadId > 0 ? b.threadId : undefined,
+        text,
+        parse_mode: "HTML",
+        disable_notification: true,
+      },
+      8_000
+    ).catch(() => null);
+  }
+}
+
+const PRESET_TOPIC_TITLES: Record<string, string> = {
+  عمومی: "📡 ارسال به کانال‌های عمومی",
+  سیاسی: "🏛 ارسال به کانال‌های سیاسی",
+  ورزشی: "⚽ ارسال به کانال‌های ورزشی",
+  اقتصادی: "💰 ارسال به کانال‌های اقتصادی",
+  فناوری: "💻 ارسال به کانال‌های فناوری",
+  فرهنگی: "🎭 ارسال به کانال‌های فرهنگی",
+};
+
+const TOPIC_COLORS = [0x6fb9f0, 0xffd67e, 0xcb86db, 0x8eee98, 0xff93b2, 0xfb6f5f];
+
+export interface AutoForumTopicsResult {
+  ok: boolean;
+  needsForumEnable?: boolean;
+  needsManageTopicsPermission?: boolean;
+  error?: string;
+  steps?: string[];
+  chatId?: string;
+  chatTitle?: string;
+  createdCount: number;
+  skippedCount: number;
+  summaryLines: string[];
+  bindings: ForumTopicBinding[];
+}
+
+export async function setupGroupForumTopics(options: {
+  targetChatId: string | number;
+  onlyMissing?: boolean;
+}): Promise<AutoForumTopicsResult> {
+  const { targetChatId, onlyMissing = true } = options;
+  if (!settings.telegramBotToken.trim()) {
+    return {
+      ok: false,
+      error: "توکن ربات تلگرام (TELEGRAM_BOT_TOKEN) روی سرور تنظیم نشده است.",
+      createdCount: 0,
+      skippedCount: 0,
+      summaryLines: [],
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  const [meRes, chatRes] = await Promise.all([
+    callTelegramApi<{ id: number; username?: string }>("getMe"),
+    callTelegramApi<{
+      id: number;
+      type?: string;
+      title?: string;
+      is_forum?: boolean;
+    }>("getChat", { chat_id: targetChatId }),
+  ]);
+
+  if (!chatRes.ok || !chatRes.result) {
+    return {
+      ok: false,
+      error:
+        chatRes.description ||
+        "گروه یافت نشد یا ربات هنوز به گروه اضافه نشده است. ابتدا ربات را به گروه اضافه و ادمین کنید.",
+      steps: [
+        "گروه را در تلگرام بسازید.",
+        `ربات @${runtimeConfig.botUsername} را به گروه اضافه کنید و دسترسی Admin (شامل Manage Topics) بدهید.`,
+        "شناسه عددی گروه (مثلاً -100...) را وارد کنید یا داخل خود گروه دستور /setupgroup را بفرستید.",
+      ],
+      createdCount: 0,
+      skippedCount: 0,
+      summaryLines: [],
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  const chat = chatRes.result;
+  if (chat.type !== "group" && chat.type !== "supergroup") {
+    return {
+      ok: false,
+      error: "این شناسه متعلق به کانال یا چت خصوصی است؛ برای ساخت تاپیک‌ها باید شناسه یک «گروه» را وارد کنید.",
+      createdCount: 0,
+      skippedCount: 0,
+      summaryLines: [],
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  if (!chat.is_forum) {
+    return {
+      ok: false,
+      needsForumEnable: true,
+      chatId: String(chat.id),
+      chatTitle: chat.title || String(chat.id),
+      error:
+        "بخش موضوعات (Topics) در تنظیمات این گروه هنوز روشن نیست. به دلیل محدودیت رسمی Bot API تلگرام، خودِ ربات اجازهٔ تبدیل گروه معمولی به گروه موضوع‌دار را ندارد و مالک گروه باید یک‌بار گزینهٔ Topics را روشن کند.",
+      steps: [
+        `در تلگرام وارد گروه «${chat.title || chat.id}» شوید و Edit (ویرایش گروه) را بزنید.`,
+        "گزینه Topics (موضوعات) را روشن (ON) کرده و Save بزنید.",
+        "حالا دوباره دکمه «ساخت خودکار همه تاپیک‌ها» (یا دستور /setupgroup) را بزنید تا ربات همه دسته‌ها، کانال‌ها و تاپیک گزارش خطا را بسازد.",
+      ],
+      createdCount: 0,
+      skippedCount: 0,
+      summaryLines: [],
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  if (meRes.ok && meRes.result?.id) {
+    const memberRes = await callTelegramApi<{
+      status?: string;
+      can_manage_topics?: boolean;
+    }>("getChatMember", {
+      chat_id: chat.id,
+      user_id: meRes.result.id,
+    });
+    const status = memberRes.result?.status;
+    const canManage =
+      status === "creator" || (status === "administrator" && memberRes.result?.can_manage_topics !== false);
+    if (!canManage) {
+      return {
+        ok: false,
+        needsManageTopicsPermission: true,
+        chatId: String(chat.id),
+        chatTitle: chat.title || String(chat.id),
+        error: "ربات در این گروه مجوز «مدیریت موضوعات (Manage Topics)» ندارد.",
+        steps: [
+          "وارد تنظیمات گروه ← Administrators شوید.",
+          `ربات @${runtimeConfig.botUsername} را انتخاب کرده و دسترسی Manage Topics را فعال کنید.`,
+          "دوباره /setupgroup را اجرا کنید.",
+        ],
+        createdCount: 0,
+        skippedCount: 0,
+        summaryLines: [],
+        bindings: getForumTopicBindings(),
+      };
+    }
+  }
+
+  const resolvedChatId = String(chat.id);
+  const resolvedTitle = (chat.title || resolvedChatId).slice(0, 100);
+  const existingBindings = getForumTopicBindings();
+
+  interface DesiredTopicSpec {
+    targetType: ForumTopicTargetType;
+    groupName: string;
+    topicTitle: string;
+    targetChannelId?: string;
+    welcomeHtml: string;
+  }
+
+  const desired: DesiredTopicSpec[] = [];
+  const seenGroupKeys = new Set<string>();
+  const addGroupTopic = (rawName: string) => {
+    const groupName = normalizeTopicGroupName(rawName);
+    if (!groupName) return;
+    const key = groupName.toLowerCase();
+    if (seenGroupKeys.has(key)) return;
+    seenGroupKeys.add(key);
+    const topicTitle = PRESET_TOPIC_TITLES[groupName] || `📡 ارسال به کانال‌های ${groupName}`;
+    const chCount = getChannelsForGroup(runtimeConfig.channels, groupName).length;
+    desired.push({
+      targetType: "group",
+      groupName,
+      topicTitle,
+      welcomeHtml: `🏷 <b>${escapeHtml(topicTitle)}</b>\n\nهر متن، عکس یا ویدیویی که داخل این تاپیک ارسال/فوروارد کنید، مستقیم پس از پاکسازی به کانال‌های دسته «<b>${escapeHtml(groupName)}</b>» (${chCount} کانال متصل) منتشر می‌شود.`,
+    });
+  };
+
+  for (const preset of DEFAULT_TOPIC_GROUP_PRESETS) {
+    addGroupTopic(preset);
+  }
+  for (const g of collectChannelGroups(runtimeConfig.channels)) {
+    addGroupTopic(g.name);
+  }
+
+  for (const ch of runtimeConfig.channels) {
+    desired.push({
+      targetType: "channel",
+      groupName: ch.name.slice(0, 40),
+      topicTitle: `📣 ${ch.name.slice(0, 56)}`,
+      targetChannelId: ch.id,
+      welcomeHtml: `📣 <b>ارسال مستقیم به کانال «${escapeHtml(ch.name)}»</b> (<code>${escapeHtml(ch.chatId)}</code>)\n\nهر مطلبی داخل این تاپیک بفرستید، فقط و مستقیماً به همین کانال و پیام‌رسان‌های متصل آن منتشر خواهد شد.`,
+    });
+  }
+
+  desired.push({
+    targetType: "reports",
+    groupName: "گزارشات ربات",
+    topicTitle: "🩺 گزارشات و باگ‌های ربات",
+    welcomeHtml:
+      "🩺 <b>تاپیک گزارشات و عیب‌یابی ربات فعال شد</b>\n\n• خطاهای احتمالی ارسال تلگرام، درگاه‌های پیام‌رسان/شبکه‌های اجتماعی، و اختلالات Polling به‌صورت خودکار اینجا گزارش می‌شوند.\n• برای بررسی وضعیت زنده سیستم همین‌جا دستور <code>/status</code> را بفرستید.",
+  });
+
+  let nextBindings = [...existingBindings];
+  let createdCount = 0;
+  let skippedCount = 0;
+  const summaryLines: string[] = [];
+
+  for (let i = 0; i < desired.length; i += 1) {
+    const spec = desired[i];
+    const already = nextBindings.find((b) => {
+      if (String(b.chatId) !== resolvedChatId) return false;
+      const bType = b.targetType || "group";
+      if (bType !== spec.targetType) return false;
+      if (spec.targetType === "channel") {
+        return b.targetChannelId === spec.targetChannelId;
+      }
+      if (spec.targetType === "reports") return true;
+      return b.groupName.toLowerCase() === spec.groupName.toLowerCase();
+    });
+
+    if (already && onlyMissing) {
+      skippedCount += 1;
+      summaryLines.push(`⏭ موجود بود: ${already.topicTitle}`);
+      continue;
+    }
+
+    const res = await callTelegramApi<{ message_thread_id: number; name?: string }>(
+      "createForumTopic",
+      {
+        chat_id: chat.id,
+        name: spec.topicTitle.slice(0, 128),
+        icon_color: TOPIC_COLORS[i % TOPIC_COLORS.length],
+      }
+    );
+
+    if (!res.ok || !res.result?.message_thread_id) {
+      summaryLines.push(
+        `❌ خطا در ساخت «${spec.topicTitle}»: ${res.description || "ناموفق"}`
+      );
+      continue;
+    }
+
+    const threadId = res.result.message_thread_id;
+    const createdBinding: ForumTopicBinding = {
+      id: `ft-${Date.now().toString(36)}-${i}`,
+      chatId: resolvedChatId,
+      chatTitle: resolvedTitle,
+      threadId,
+      topicTitle: (res.result.name || spec.topicTitle).slice(0, 80),
+      groupName: spec.groupName,
+      targetType: spec.targetType,
+      ...(spec.targetChannelId ? { targetChannelId: spec.targetChannelId } : {}),
+    };
+    nextBindings = nextBindings.filter(
+      (b) => !(String(b.chatId) === resolvedChatId && Number(b.threadId) === threadId)
+    );
+    nextBindings.push(createdBinding);
+    createdCount += 1;
+    summaryLines.push(`✅ ساخته شد: ${createdBinding.topicTitle}`);
+
+    await callTelegramApi("sendMessage", {
+      chat_id: chat.id,
+      message_thread_id: threadId,
+      text: spec.welcomeHtml,
+      parse_mode: "HTML",
+      disable_notification: true,
+    }).catch(() => null);
+
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  runtimeConfig.topicForumBindings = sanitizeForumBindings(nextBindings);
+  persistRuntimeConfig();
+
+  return {
+    ok: true,
+    chatId: resolvedChatId,
+    chatTitle: resolvedTitle,
+    createdCount,
+    skippedCount,
+    summaryLines,
+    bindings: runtimeConfig.topicForumBindings,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Delayed, Scheduled & Recurring Post Scheduler
+// ---------------------------------------------------------------------------
+interface ScheduledJobRecord extends ScheduledPublishJobSummary {
+  telegramChatId?: number;
+}
+
+function loadScheduledJobsFromDisk(): ScheduledJobRecord[] {
+  try {
+    if (fs.existsSync(SCHEDULER_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SCHEDULER_FILE, "utf8"));
+      if (Array.isArray(parsed)) {
+        return parsed.filter((j) => j && typeof j.id === "string" && typeof j.nextRunAt === "string");
+      }
+    }
+  } catch (err) {
+    console.warn("[dastyar] Failed to load scheduled jobs:", err);
+  }
+  return [];
+}
+
+let scheduledJobs: ScheduledJobRecord[] = loadScheduledJobsFromDisk();
+
+function persistScheduledJobs(): void {
+  try {
+    fs.mkdirSync(path.dirname(SCHEDULER_FILE), { recursive: true });
+    const tmp = `${SCHEDULER_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(scheduledJobs), "utf8");
+    fs.renameSync(tmp, SCHEDULER_FILE);
+  } catch (err) {
+    console.warn("[dastyar] Failed to persist scheduled jobs:", err);
+  }
+}
+
+export function listScheduledJobs(filter?: {
+  ownerUid?: string;
+  isAdmin?: boolean;
+}): ScheduledPublishJobSummary[] {
+  const list =
+    filter && !filter.isAdmin && filter.ownerUid
+      ? scheduledJobs.filter((j) => j.ownerUid === filter.ownerUid)
+      : scheduledJobs;
+  return [...list]
+    .sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt))
+    .map(({ telegramChatId: _omit, ...rest }) => rest);
+}
+
+export function getScheduledJobById(id: string): ScheduledJobRecord | null {
+  return scheduledJobs.find((j) => j.id === id) ?? null;
+}
+
+export function createScheduledJob(input: {
+  workspaceId: string;
+  ownerUid: string;
+  channelIds: string[];
+  rawText: string;
+  mediaType?: "photo" | "video" | "document";
+  mediaUrl?: string;
+  boldFirstLine?: boolean;
+  kind: ScheduleKind;
+  delayMinutes?: number;
+  runAt?: string;
+  repeatIntervalMinutes?: number;
+  maxRuns?: number | null;
+  telegramChatId?: number;
+}): { ok: boolean; job?: ScheduledPublishJobSummary; error?: string } {
+  const targetIds = input.channelIds.filter(Boolean);
+  const resolvedChannels =
+    targetIds.length > 0
+      ? runtimeConfig.channels.filter((c) => targetIds.includes(c.id))
+      : runtimeConfig.channels.filter((c) => c.isDefault);
+  const finalChannels =
+    resolvedChannels.length > 0 ? resolvedChannels : runtimeConfig.channels.slice(0, 1);
+
+  if (finalChannels.length === 0) {
+    return { ok: false, error: "هیچ کانالی برای زمان‌بندی وجود ندارد." };
+  }
+  if (!input.rawText.trim() && !input.mediaUrl?.trim()) {
+    return { ok: false, error: "متن پیام یا رسانه باید وارد شود." };
+  }
+  if (input.mediaUrl?.trim() && safeExternalUrl(input.mediaUrl.trim()) === null && !input.mediaUrl.startsWith("data:")) {
+    return { ok: false, error: "نشانی رسانه معتبر نیست." };
+  }
+
+  let nextRunMs = Date.now() + 60_000;
+  let delayMinutes: number | undefined;
+  let repeatIntervalMinutes: number | undefined;
+
+  if (input.kind === "delay") {
+    delayMinutes = Math.max(1, Math.min(43_200, Math.round(input.delayMinutes ?? 10)));
+    nextRunMs = Date.now() + delayMinutes * 60_000;
+  } else if (input.kind === "once") {
+    const parsed = input.runAt ? Date.parse(input.runAt) : NaN;
+    if (!Number.isFinite(parsed) || parsed <= Date.now() - 30_000) {
+      return { ok: false, error: "زمان ارسال مشخص‌شده باید در آینده باشد." };
+    }
+    nextRunMs = parsed;
+  } else {
+    repeatIntervalMinutes = Math.max(
+      1,
+      Math.min(43_200, Math.round(input.repeatIntervalMinutes ?? 60))
+    );
+    const initialDelay =
+      typeof input.delayMinutes === "number" && input.delayMinutes >= 0
+        ? Math.min(43_200, Math.round(input.delayMinutes))
+        : repeatIntervalMinutes;
+    nextRunMs = Date.now() + Math.max(1, initialDelay) * 60_000;
+  }
+
+  const job: ScheduledJobRecord = {
+    id: `sch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    workspaceId: input.workspaceId || "default",
+    ownerUid: input.ownerUid,
+    channelIds: finalChannels.map((c) => c.id),
+    channelNames: finalChannels.map((c) => c.name),
+    rawText: input.rawText.trim().slice(0, 4096),
+    mediaType: input.mediaType,
+    mediaUrl: input.mediaUrl?.trim() || undefined,
+    boldFirstLine: input.boldFirstLine,
+    kind: input.kind,
+    delayMinutes,
+    repeatIntervalMinutes,
+    nextRunAt: new Date(nextRunMs).toISOString(),
+    lastRunAt: null,
+    runCount: 0,
+    maxRuns:
+      typeof input.maxRuns === "number" && input.maxRuns > 0
+        ? Math.min(500, Math.round(input.maxRuns))
+        : null,
+    paused: false,
+    lastStatus: "در صف انتظار",
+    createdAt: new Date().toISOString(),
+    telegramChatId: input.telegramChatId,
+  };
+
+  scheduledJobs.unshift(job);
+  if (scheduledJobs.length > 120) {
+    scheduledJobs.length = 120;
+  }
+  persistScheduledJobs();
+  const { telegramChatId: _omit, ...summary } = job;
+  return { ok: true, job: summary };
+}
+
+export function toggleScheduledJob(id: string, paused?: boolean): ScheduledPublishJobSummary | null {
+  const job = scheduledJobs.find((j) => j.id === id);
+  if (!job) return null;
+  job.paused = typeof paused === "boolean" ? paused : !job.paused;
+  if (!job.paused && Date.parse(job.nextRunAt) < Date.now() && job.repeatIntervalMinutes) {
+    job.nextRunAt = new Date(Date.now() + 30_000).toISOString();
+  }
+  persistScheduledJobs();
+  const { telegramChatId: _omit, ...summary } = job;
+  return summary;
+}
+
+export function deleteScheduledJob(id: string): boolean {
+  const before = scheduledJobs.length;
+  scheduledJobs = scheduledJobs.filter((j) => j.id !== id);
+  if (scheduledJobs.length !== before) {
+    persistScheduledJobs();
+    return true;
+  }
+  return false;
+}
+
+async function executeScheduledJob(job: ScheduledJobRecord): Promise<void> {
+  const targets = runtimeConfig.channels.filter((c) => job.channelIds.includes(c.id));
+  if (targets.length === 0) {
+    job.lastStatus = "خطا: کانال مقصد یافت نشد";
+    job.paused = true;
+    persistScheduledJobs();
+    await notifyReportsTopics({
+      category: "scheduler",
+      title: "حذف یا نبود کانال مقصد در صف زمان‌بندی",
+      detail: `کار ${job.id}: کانال‌ها (${job.channelNames.join("، ")}) یافت نشدند.`,
+    });
+    return;
+  }
+
+  let resolvedInput: MediaBufferInput | null = null;
+  if (job.mediaType && job.mediaUrl) {
+    resolvedInput = job.mediaUrl.startsWith("data:")
+      ? decodeDataUrlBuffer(job.mediaUrl)
+      : await resolveMediaBuffer(job.mediaUrl);
+  }
+
+  let okCount = 0;
+  const lines: string[] = [];
+  for (const ch of targets) {
+    let mediaBuffer: MediaBufferAttachment | undefined;
+    if (resolvedInput && job.mediaType && (job.mediaType === "photo" || job.mediaType === "video")) {
+      if (ch.watermark?.enabled) {
+        const wmRes = await applyChannelWatermarkToMedia({
+          input: resolvedInput,
+          mediaKind: job.mediaType,
+          watermark: ch.watermark,
+          seed: Date.now(),
+        });
+        mediaBuffer = {
+          buffer: wmRes.buffer,
+          filename: `dastyar-${job.mediaType}.${wmRes.ext}`,
+          mime: wmRes.mime,
+        };
+      } else {
+        mediaBuffer = {
+          buffer: resolvedInput.buffer,
+          filename: `dastyar-${job.mediaType}.${resolvedInput.ext}`,
+          mime: resolvedInput.mime,
+        };
+      }
+    }
+
+    const syntheticMedia: InboundMedia | undefined =
+      job.mediaType && job.mediaUrl
+        ? { kind: job.mediaType, fileId: job.mediaUrl }
+        : undefined;
+
+    const line = await publishPostToChannel(
+      ch,
+      job.rawText,
+      "web",
+      syntheticMedia,
+      mediaBuffer,
+      job.mediaUrl,
+      job.boldFirstLine
+    );
+    lines.push(line);
+    if (line.startsWith("✅")) okCount += 1;
+  }
+
+  job.lastRunAt = new Date().toISOString();
+  job.runCount += 1;
+  job.lastStatus = `${okCount}/${targets.length} کانال منتشر شد`;
+
+  if (job.kind === "recurring" && job.repeatIntervalMinutes) {
+    if (job.maxRuns && job.runCount >= job.maxRuns) {
+      job.paused = true;
+      job.lastStatus += " (تکمیل شد)";
+    } else {
+      job.nextRunAt = new Date(Date.now() + job.repeatIntervalMinutes * 60_000).toISOString();
+    }
+  } else {
+    job.paused = true;
+    job.lastStatus += " (اجرا شد)";
+  }
+  persistScheduledJobs();
+
+  if (job.telegramChatId) {
+    await callTelegramApi("sendMessage", {
+      chat_id: job.telegramChatId,
+      text: `⏰ <b>گزارش اجرای صف زمان‌بندی:</b>\n\n${lines.join("\n")}`,
+      parse_mode: "HTML",
+    }).catch(() => null);
+  }
+}
+
+export async function runScheduledJobNow(id: string): Promise<ScheduledPublishJobSummary | null> {
+  const job = scheduledJobs.find((j) => j.id === id);
+  if (!job) return null;
+  await executeScheduledJob(job);
+  const { telegramChatId: _omit, ...summary } = job;
+  return summary;
+}
+
+let schedulerInterval: ReturnType<typeof setInterval> | null = null;
+let schedulerTickBusy = false;
+
+export function startSchedulerLoop(): void {
+  if (schedulerInterval) return;
+  schedulerInterval = setInterval(async () => {
+    if (schedulerTickBusy) return;
+    schedulerTickBusy = true;
+    try {
+      const now = Date.now();
+      const due = scheduledJobs.filter(
+        (j) => !j.paused && Number.isFinite(Date.parse(j.nextRunAt)) && Date.parse(j.nextRunAt) <= now
+      );
+      for (const job of due) {
+        await executeScheduledJob(job);
+      }
+    } catch (err) {
+      console.error("[dastyar] Scheduler tick error:", err);
+      await notifyReportsTopics({
+        category: "scheduler",
+        title: "خطا در اجرای صف زمان‌بندی",
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      schedulerTickBusy = false;
+    }
+  }, 15_000);
+}
+
+export function stopSchedulerLoop(): void {
+  if (schedulerInterval) {
+    clearInterval(schedulerInterval);
+    schedulerInterval = null;
+  }
+}
+
+function isModuleEnabledForGate(gate: BotButtonItem["moduleGate"]): boolean {
+  if (!gate) return true;
+  if (gate in runtimeConfig.modules) {
+    return runtimeConfig.modules[gate as DomesticMessengerKey | "transfer_bots"];
+  }
+  return true;
+}
+
 function buildInlineKeyboardFromButtons(buttons: BotButtonItem[]): OutboundInlineButton[][] {
   const rows: OutboundInlineButton[][] = [];
   const visible = buttons.filter(
-    (b) => b.enabled && (!b.moduleGate || runtimeConfig.modules[b.moduleGate])
+    (b) => b.enabled && isModuleEnabledForGate(b.moduleGate)
   );
   for (const row of groupButtonsByRow(visible)) {
     rows.push(
@@ -1182,7 +2363,19 @@ interface TelegramUpdate {
   update_id?: number;
   message?: {
     message_id?: number;
-    chat?: { id?: number; type?: string };
+    message_thread_id?: number;
+    is_topic_message?: boolean;
+    forum_topic_created?: { name?: string };
+    reply_to_message?: {
+      forum_topic_created?: { name?: string };
+    };
+    chat?: {
+      id?: number;
+      type?: string;
+      title?: string;
+      username?: string;
+      is_forum?: boolean;
+    };
     from?: { id?: number; username?: string };
     text?: string;
     caption?: string;
@@ -1195,7 +2388,7 @@ interface TelegramUpdate {
     id?: string;
     data?: string;
     from?: { id?: number; username?: string };
-    message?: { chat?: { id?: number } };
+    message?: { chat?: { id?: number; type?: string }; message_thread_id?: number };
   };
 }
 
@@ -1339,21 +2532,373 @@ function formatChannelCardHeader(ch: ChannelConfig): string {
     activeRelays.length > 0
       ? activeRelays.map((k) => `${DOMESTIC_GUIDE_MAP[k].emoji} ${DOMESTIC_GUIDE_MAP[k].nameFa}`).join("، ")
       : "غیرفعال";
+  const socialMods = runtimeConfig.socialModules ?? createDefaultStudioConfig().socialModules!;
+  const activeSocials = SOCIAL_PLATFORMS.filter(
+    (k) => socialMods[k] && ch.socialRelays?.[k]?.enabled && ch.socialRelays[k].target.trim()
+  );
+  const socialText =
+    activeSocials.length > 0
+      ? activeSocials.map((k) => `${SOCIAL_GUIDE_MAP[k].emoji} ${SOCIAL_GUIDE_MAP[k].nameFa}`).join("، ")
+      : "غیرفعال";
   const wmModeLabel = ch.watermark.mode === "image" ? "تصویری (PNG)" : "متنی";
   const wmSize = ch.watermark.size ?? 100;
   const sigPosLabel = SIGNATURE_POSITION_LABELS[ch.signaturePosition || "end"];
   const mediaPosLabel = MEDIA_POSITION_LABELS[ch.mediaPosition || "top"];
+  const groups = normalizeTopicGroupList(ch.topicGroups);
+  const keywords = normalizeRoutingKeywordList(ch.routingKeywords);
   return [
     `📡 <b>${escapeHtml(ch.name)}</b> (<code>${escapeHtml(ch.chatId)}</code>)`,
     `⭐ کانال پیش‌فرض: <b>${ch.isDefault ? "بله" : "خیر"}</b>`,
+    `📰 تیتر بولد خودکار خط اول: <b>${ch.boldFirstLine !== false ? "فعال" : "خاموش"}</b>`,
+    `🏷 گروه‌های موضوعی: <b>${escapeHtml(groups.join("، ") || "بدون گروه")}</b>`,
+    `🔑 کلیدواژه‌های خودکار: <b>${escapeHtml(keywords.slice(0, 6).join("، ") || "تنظیم‌نشده")}</b>`,
     `⏱ صف انتشار: <b>${QUEUE_MODE_LABELS[ch.queueMode]}</b>`,
     `🔤 فونت: <b>${CHANNEL_FONT_LABELS[ch.fontPreset || "default"]}</b>`,
     `✍️ امضا: <b>${ch.useDefaultSignature ? "امضای پیش‌فرض فضای کاری" : ch.signature.trim() ? "اختصاصی" : "بدون امضا"}</b> (${sigPosLabel})`,
     `🖼 جایگاه عکس/رسانه: <b>${mediaPosLabel}</b>`,
     `🏷 واترمارک: <b>${ch.watermark.enabled ? `فعال · ${wmModeLabel} (${WATERMARK_POSITION_LABELS[ch.watermark.position]} · ${wmSize}%)` : "خاموش"}</b>`,
     `🔇 ارسال بی‌صدا: <b>${ch.silentMode ? "فعال" : "خاموش"}</b> · 🔗 پیش‌نمایش لینک: <b>${ch.disableWebPagePreview ? "خاموش" : "فعال"}</b>`,
-    `🌐 پیام‌رسان‌های متصل: ${relayText}`,
+    `🌐 پیام‌رسان‌های داخلی: ${relayText}`,
+    `📱 شبکه‌های اجتماعی: ${socialText}`,
   ].join("\n");
+}
+
+function getAllKnownGroupNamesForChannel(ch: ChannelConfig): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (name: string) => {
+    const clean = normalizeTopicGroupName(name);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  for (const preset of DEFAULT_TOPIC_GROUP_PRESETS) push(preset);
+  for (const g of collectChannelGroups(runtimeConfig.channels)) push(g.name);
+  for (const g of normalizeTopicGroupList(ch.topicGroups)) push(g);
+  return out.slice(0, 18);
+}
+
+async function sendChannelGroupsMenu(chatId: number, ch: ChannelConfig): Promise<void> {
+  const currentGroups = normalizeTopicGroupList(ch.topicGroups);
+  const currentSet = new Set(currentGroups.map((g) => g.toLowerCase()));
+  const keywords = normalizeRoutingKeywordList(ch.routingKeywords);
+  const knownGroups = getAllKnownGroupNamesForChannel(ch);
+
+  const rows: OutboundInlineButton[][] = [];
+  for (let i = 0; i < knownGroups.length; i += 2) {
+    const pair = knownGroups.slice(i, i + 2);
+    rows.push(
+      pair.map((name, offset) => ({
+        text: `${currentSet.has(name.toLowerCase()) ? "✅ " : "⬜ "}${name}`,
+        callback_data: `chgrp:tog:${i + offset}`,
+      }))
+    );
+  }
+  rows.push([
+    { text: "➕ افزودن نام گروه دلخواه", callback_data: "chgrp:custom" },
+    { text: "🔑 کلیدواژه‌های خودکار", callback_data: "chgrp:keywords" },
+  ]);
+  rows.push([{ text: "🔙 بازگشت به کانال", callback_data: `ch:open:${ch.id.slice(0, 48)}` }]);
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    text: [
+      `🏷 <b>گروه‌ها و هدایت موضوعی — ${escapeHtml(ch.name)}</b>`,
+      "",
+      `• گروه‌های فعال این کانال: <b>${escapeHtml(currentGroups.join("، ") || "هنوز انتخاب نشده")}</b>`,
+      `• کلیدواژه‌های تشخیص خودکار: <b>${escapeHtml(keywords.join("، ") || "تنظیم‌نشده")}</b>`,
+      "",
+      "روی نام هر گروه بزنید تا این کانال به آن دسته اضافه یا از آن حذف شود (مثلاً کانال‌های ۱ تا ۳ در «سیاسی» و ۴ تا ۶ در «ورزشی»):",
+    ].join("\n"),
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function sendRoutingModeMenu(chatId: number, session: TelegramUserSession): Promise<void> {
+  const mode: TopicRoutingMode = session.routingMode || "defaults";
+  const groups = collectChannelGroups(runtimeConfig.channels);
+  const bindingsCount = getForumTopicBindings().length;
+
+  const rows: OutboundInlineButton[][] = [
+    [
+      {
+        text: `${mode === "defaults" ? "✅ " : ""}⭐ فقط پیش‌فرض‌ها`,
+        callback_data: "rt:mode:defaults",
+      },
+      {
+        text: `${mode === "ask" ? "✅ " : ""}🎛 انتخاب با دکمه`,
+        callback_data: "rt:mode:ask",
+      },
+    ],
+    [
+      {
+        text: `${mode === "auto" ? "✅ " : ""}🤖 خودکار (#هشتگ/کلیدواژه)`,
+        callback_data: "rt:mode:auto",
+      },
+    ],
+  ];
+
+  for (let i = 0; i < groups.length; i += 2) {
+    const pair = groups.slice(i, i + 2);
+    rows.push(
+      pair.map((g, offset) => {
+        const locked =
+          mode === "group" &&
+          session.activeGroupName?.toLowerCase() === g.name.toLowerCase();
+        return {
+          text: `${locked ? "🔒 " : "🏷 "}${g.name} (${g.count})`,
+          callback_data: `rt:grp:${i + offset}`,
+        };
+      })
+    );
+  }
+
+  rows.push([{ text: "🪄 ساخت خودکار همه تاپیک‌ها در گروه", callback_data: "rt:autosetup" }]);
+  rows.push([{ text: `💬 تاپیک‌های گروه متصل (${bindingsCount})`, callback_data: "rt:topics" }]);
+  rows.push([{ text: "📡 مدیریت گروه‌بندی کانال‌ها", callback_data: "menu:channels" }]);
+  rows.push([{ text: "🔙 بازگشت به منوی اصلی", callback_data: "menu:home" }]);
+
+  const activeGroupLine =
+    mode === "group" && session.activeGroupName
+      ? `\n📌 گروه قفل‌شده فعلی: <b>${escapeHtml(session.activeGroupName)}</b>`
+      : "";
+  const groupSummary =
+    groups.length > 0
+      ? groups.map((g) => `• <b>${escapeHtml(g.name)}</b>: ${g.count} کانال`).join("\n")
+      : "• هنوز گروهی روی کانال‌ها ثبت نشده است (از مدیریت کانال‌ها → گروه‌ها و کلیدواژه اضافه کنید).";
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    text: [
+      "🎯 <b>مدیریت انتشار چندکاناله و هدایت موضوعی</b>",
+      "",
+      `• حالت فعلی در چت خصوصی: <b>${TOPIC_ROUTING_MODE_LABELS[mode]}</b>${activeGroupLine}`,
+      "",
+      "<b>گروه‌های تعریف‌شده:</b>",
+      groupSummary,
+      "",
+      "<i>نکته سریع:</i> با زدن «🪄 ساخت خودکار همه تاپیک‌ها»، ربات تاپیک‌های دسته‌بندی (عمومی، سیاسی، ورزشی، اقتصادی، فناوری، فرهنگی)، تاپیک اختصاصی هر کانال و تاپیک گزارشات را در گروه موضوع‌دار شما می‌سازد.",
+    ].join("\n"),
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function sendForumTopicsOverview(chatId: number, threadId?: number): Promise<void> {
+  const bindings = getForumTopicBindings();
+  const groups = collectChannelGroups(runtimeConfig.channels);
+
+  const lines =
+    bindings.length > 0
+      ? bindings.map((b) => {
+          if (b.targetType === "reports") {
+            return `• <b>${escapeHtml(b.chatTitle)}</b> › تاپیک «<b>${escapeHtml(b.topicTitle)}</b>» ← 🩺 <b>گزارشات و خطاهای ربات</b>`;
+          }
+          if (b.targetType === "channel") {
+            return `• <b>${escapeHtml(b.chatTitle)}</b> › تاپیک «<b>${escapeHtml(b.topicTitle)}</b>» ← 📣 کانال مستقیم <b>${escapeHtml(b.groupName)}</b>`;
+          }
+          const chCount = getChannelsForGroup(runtimeConfig.channels, b.groupName).length;
+          return `• <b>${escapeHtml(b.chatTitle)}</b> › تاپیک «<b>${escapeHtml(b.topicTitle)}</b>» ← دسته <b>${escapeHtml(b.groupName)}</b> (${chCount} کانال)`;
+        })
+      : ["هنوز هیچ تاپیک گروه تلگرامی متصل نشده است."];
+
+  const rows: OutboundInlineButton[][] = [];
+  if (!threadId) {
+    rows.push([{ text: "🪄 ساخت خودکار همه تاپیک‌ها در گروه", callback_data: "rt:autosetup" }]);
+    for (const b of bindings.slice(0, 8)) {
+      rows.push([
+        {
+          text: `🗑 قطع اتصال «${b.topicTitle}»`,
+          callback_data: `rt:unbind:${b.id.slice(0, 44)}`,
+        },
+      ]);
+    }
+    rows.push([{ text: "🎯 بازگشت به هدایت موضوعی", callback_data: "menu:routing" }]);
+    rows.push([{ text: "🔙 منوی اصلی", callback_data: "menu:home" }]);
+  }
+
+  const availableGroupsText =
+    groups.length > 0
+      ? groups.map((g) => `<code>${escapeHtml(g.name)}</code>`).join("، ")
+      : "<code>سیاسی</code>، <code>ورزشی</code>";
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    message_thread_id: threadId && threadId > 0 ? threadId : undefined,
+    text: [
+      "💬 <b>اتصال گروه تلگرام با موضوعات (Forum Topics)</b>",
+      "",
+      ...lines.slice(0, 20),
+      ...(lines.length > 20 ? [`... و ${lines.length - 20} تاپیک دیگر (مشاهده کامل در پنل وب)`] : []),
+      "",
+      "<b>روش خودکار ۳ مرحله‌ای:</b>",
+      "۱. یک گروه تلگرام بسازید و در تنظیمات گروه گزینه <b>موضوعات (Topics)</b> را روشن (ON) کنید.",
+      `۲. ربات <code>@${escapeHtml(runtimeConfig.botUsername)}</code> را با دسترسی <b>Manage Topics</b> ادمین کنید.`,
+      "۳. داخل همان گروه دستور <code>/setupgroup</code> را بفرستید (یا در چت خصوصی دکمه ساخت خودکار را بزنید) تا ربات همه تاپیک‌های موضوعی، تک‌کاناله و گزارشات را بسازد و متصل کند.",
+      "",
+      `دسته‌های پیشنهادی فعلی: ${availableGroupsText}`,
+    ].join("\n"),
+    parse_mode: "HTML",
+    reply_markup: rows.length > 0 ? { inline_keyboard: rows } : undefined,
+  });
+}
+
+async function sendBotDiagnosticsStatus(chatId: number, threadId?: number): Promise<void> {
+  const polling = getPollingStatus();
+  const bindings = getForumTopicBindings();
+  const activeJobs = scheduledJobs.filter((j) => !j.paused).length;
+  const relaysReady = DOMESTIC_MESSENGERS.filter((k) => getRelayTokenConfigured(k)).length;
+  const socialsReady = SOCIAL_PLATFORMS.filter((k) => getSocialTokenConfigured(k)).length;
+  const lastErrors = runtimePublications.filter((p) => p.status === "FAILED").slice(0, 3);
+
+  const errLines =
+    lastErrors.length > 0
+      ? lastErrors.map((e) => `  ↳ ❌ <b>${escapeHtml(e.channelName)}</b>: ${escapeHtml(e.errorMessage.slice(0, 90))}`).join("\n")
+      : "  ↳ ✅ هیچ خطای اخیری ثبت نشده است.";
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    message_thread_id: threadId && threadId > 0 ? threadId : undefined,
+    text: [
+      `🩺 <b>وضعیت سلامت ${escapeHtml(runtimeConfig.botName)}</b>`,
+      "",
+      `• دریافت پیام (Polling): <b>${polling.running ? "🟢 فعال" : "🟡 متوقف"}</b> (پردازش: ${polling.processedCount})`,
+      ...(polling.lastError ? [`• آخرین خطای Polling: <code>${escapeHtml(polling.lastError.slice(0, 120))}</code>`] : []),
+      `• کانال‌های متصل: <b>${runtimeConfig.channels.length}</b> · تاپیک‌های گروه: <b>${bindings.length}</b>`,
+      `• صف زمان‌بندی فعال: <b>${activeJobs}</b> کار`,
+      `• درگاه‌های پیام‌رسان آماده: <b>${relaysReady}/5</b> · شبکه‌های اجتماعی آماده: <b>${socialsReady}/6</b>`,
+      "",
+      "<b>آخرین خطاهای ارسال:</b>",
+      errLines,
+    ].join("\n"),
+    parse_mode: "HTML",
+  });
+}
+
+function prunePendingPublishPicks(): void {
+  const now = Date.now();
+  for (const [k, v] of pendingPublishPicks) {
+    if (now - v.createdAt > PENDING_PICK_TTL_MS) {
+      pendingPublishPicks.delete(k);
+    }
+  }
+  while (pendingPublishPicks.size > 60) {
+    const oldest = pendingPublishPicks.keys().next().value;
+    if (!oldest) break;
+    pendingPublishPicks.delete(oldest);
+  }
+}
+
+async function isAuthorizedGroupSender(chatId: number, userId: number): Promise<boolean> {
+  if (isAuthorizedTelegramAdmin(userId)) return true;
+  const res = await callTelegramApi<{ status?: string }>("getChatMember", {
+    chat_id: chatId,
+    user_id: userId,
+  });
+  if (!res.ok || !res.result?.status) return false;
+  return res.result.status === "administrator" || res.result.status === "creator";
+}
+
+async function executePreviewAndPublishPipeline(options: {
+  chatId: number;
+  replyToMessageId: number;
+  threadId?: number;
+  rawText: string;
+  inboundMedia?: InboundMedia;
+  targets: ChannelConfig[];
+  routingBadge?: string;
+}): Promise<void> {
+  const { chatId, replyToMessageId, threadId, rawText, inboundMedia, targets, routingBadge } = options;
+  const msgSeed = replyToMessageId || Date.now();
+  let downloadedPromise: Promise<MediaBufferInput | null> | null = null;
+  const getDownloadedInbound = () => {
+    if (!inboundMedia) return Promise.resolve(null);
+    if (!downloadedPromise) {
+      downloadedPromise = downloadTelegramFileBuffer(inboundMedia.fileId, inboundMedia.kind);
+    }
+    return downloadedPromise;
+  };
+  const wmCache = new Map<string, Promise<MediaBufferAttachment | undefined>>();
+
+  // 1. Reply with transformed preview (and watermarked media)
+  const previewChannel = targets[0];
+  const previewFormatted = formatCaption({
+    rawText,
+    channel: previewChannel,
+    defaultChannelSignature: runtimeConfig.defaultChannelSignature,
+    messenger: "telegram",
+    hasMedia: Boolean(inboundMedia),
+  });
+  const previewWmBuffer = await prepareWatermarkedMediaForChannel({
+    ch: previewChannel,
+    inboundMedia,
+    seed: msgSeed,
+    downloadPromise: getDownloadedInbound,
+    wmCache,
+  });
+
+  if (inboundMedia) {
+    const previewCaption =
+      previewFormatted.output.trim() || "🖼 <i>پیش‌نمایش خروجی ربات (بدون کپشن / امضا)</i>";
+    await sendTelegramMediaPost({
+      chatId,
+      mediaType: inboundMedia.kind,
+      mediaSource: inboundMedia.fileId,
+      mediaBuffer: previewWmBuffer,
+      caption: previewCaption,
+      parseMode: previewFormatted.output.trim() ? previewFormatted.parseMode : "HTML",
+      mediaPosition: previewChannel.mediaPosition || "top",
+      disableWebPagePreview: Boolean(previewChannel.disableWebPagePreview),
+      replyToMessageId,
+      messageThreadId: threadId,
+    });
+  } else {
+    const previewText =
+      previewFormatted.output.trim() ||
+      "⚠️ پس از اعمال قواعد پاکسازی و حذف عبارات، متنی برای نمایش باقی نماند.";
+    await callTelegramApi("sendMessage", {
+      chat_id: chatId,
+      message_thread_id: threadId && threadId > 0 ? threadId : undefined,
+      text: previewText,
+      parse_mode: "HTML",
+      disable_web_page_preview: Boolean(previewChannel.disableWebPagePreview),
+      reply_to_message_id: replyToMessageId,
+      allow_sending_without_reply: true,
+    });
+  }
+
+  // 2. Publish to every target channel with its own cleanup rules, signature & watermark
+  const reportLines: string[] = [];
+  for (const ch of targets) {
+    const chWmBuffer = await prepareWatermarkedMediaForChannel({
+      ch,
+      inboundMedia,
+      seed: msgSeed,
+      downloadPromise: getDownloadedInbound,
+      wmCache,
+    });
+    reportLines.push(await publishPostToChannel(ch, rawText, "telegram", inboundMedia, chWmBuffer));
+  }
+
+  // 3. Report summary
+  const badgeLine = routingBadge ? `🎯 ${escapeHtml(routingBadge)}\n` : "";
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    message_thread_id: threadId && threadId > 0 ? threadId : undefined,
+    text: `📤 <b>گزارش انتشار:</b>\n${badgeLine}\n${reportLines.join("\n")}`,
+    parse_mode: "HTML",
+    reply_to_message_id: replyToMessageId,
+    allow_sending_without_reply: true,
+    reply_markup:
+      !threadId || threadId <= 0
+        ? {
+            inline_keyboard: [[{ text: "📊 مشاهده گزارش جامع", callback_data: "menu:reports" }]],
+          }
+        : undefined,
+  });
 }
 
 function getSelectedChannel(session: TelegramUserSession): ChannelConfig | null {
@@ -1369,20 +2914,23 @@ async function sendChannelsList(chatId: number): Promise<void> {
     const activeRelays = DOMESTIC_MESSENGERS.filter(
       (k) => ch.relays[k]?.enabled && ch.relays[k].target.trim()
     ).length;
+    const groups = normalizeTopicGroupList(ch.topicGroups);
+    const grpTag = groups.length > 0 ? ` · 🏷${groups[0]}` : "";
     const suffix = activeRelays > 0 ? ` · 🌐${activeRelays}` : "";
     return [
       {
-        text: `${ch.isDefault ? "⭐ " : "📡 "}${ch.name} (${ch.chatId})${suffix}`,
+        text: `${ch.isDefault ? "⭐ " : "📡 "}${ch.name} (${ch.chatId})${grpTag}${suffix}`,
         callback_data: `ch:open:${ch.id.slice(0, 48)}`,
       },
     ];
   });
   rows.push([{ text: "➕ افزودن کانال تلگرام جدید", callback_data: "ch:add" }]);
+  rows.push([{ text: "🎯 گروه‌ها و هدایت موضوعی", callback_data: "menu:routing" }]);
   rows.push([{ text: "🔙 بازگشت به منوی اصلی", callback_data: "menu:home" }]);
 
   const body =
     runtimeConfig.channels.length > 0
-      ? `📡 <b>مدیریت کانال‌های متصل (${runtimeConfig.channels.length})</b>\nکانال مورد نظر را برای تنظیم امضا، پاکسازی، واترمارک یا اتصال پیام‌رسان‌های داخلی انتخاب کنید:`
+      ? `📡 <b>مدیریت کانال‌های متصل (${runtimeConfig.channels.length})</b>\nکانال مورد نظر را برای تنظیم گروه موضوعی، امضا، پاکسازی، واترمارک یا اتصال پیام‌رسان‌های داخلی انتخاب کنید:`
       : "📡 <b>هنوز کانالی ثبت نشده است</b>\nربات را در کانال خود ادمین کنید و دکمه «➕ افزودن کانال تلگرام جدید» را بزنید.";
 
   await callTelegramApi("sendMessage", {
@@ -1400,6 +2948,7 @@ async function sendDefaultChannelsMenu(chatId: number): Promise<void> {
       callback_data: `def:toggle:${ch.id.slice(0, 44)}`,
     },
   ]);
+  rows.push([{ text: "🎯 حالت گروه‌ها و هدایت خودکار", callback_data: "menu:routing" }]);
   rows.push([{ text: "🔙 بازگشت به منوی اصلی", callback_data: "menu:home" }]);
   await callTelegramApi("sendMessage", {
     chat_id: chatId,
@@ -1530,12 +3079,210 @@ async function sendMessengersOverview(chatId: number): Promise<void> {
       }))
     );
   }
+  rows.push([{ text: "📱 شبکه‌های اجتماعی و ویدیو", callback_data: "soc:overview" }]);
   rows.push([{ text: "📡 اتصال پیام‌رسان به کانال‌ها", callback_data: "menu:channels" }]);
   rows.push([{ text: "🔙 بازگشت به منوی اصلی", callback_data: "menu:home" }]);
 
   await callTelegramApi("sendMessage", {
     chat_id: chatId,
     text: `🌐 <b>پیام‌رسان‌های داخلی و وضعیت درگاه‌ها</b>\n\n${lines.join("\n")}\n\nبرای مشاهده مراحل گام‌به‌گام فعال‌سازی یا خاموش/روشن کردن هر پیام‌رسان، روی دکمه آن بزنید:`,
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function sendChannelSocialListMenu(chatId: number, ch: ChannelConfig): Promise<void> {
+  const socialMods = runtimeConfig.socialModules ?? createDefaultStudioConfig().socialModules!;
+  const rows: OutboundInlineButton[][] = [];
+  for (let i = 0; i < SOCIAL_PLATFORM_GUIDES.length; i += 2) {
+    const pair = SOCIAL_PLATFORM_GUIDES.slice(i, i + 2);
+    rows.push(
+      pair.map((g) => {
+        const rel = ch.socialRelays?.[g.key];
+        const active = socialMods[g.key] && rel?.enabled && rel.target.trim();
+        return {
+          text: `${g.emoji} ${g.nameFa} ${active ? "✅" : "⬜"}`,
+          callback_data: `chsoc:open:${g.key}`,
+        };
+      })
+    );
+  }
+  rows.push([{ text: "📱 وضعیت کلی شبکه‌های اجتماعی", callback_data: "soc:overview" }]);
+  rows.push([{ text: "🔙 بازگشت به تنظیمات کانال", callback_data: `ch:open:${ch.id.slice(0, 48)}` }]);
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    text: `📱 <b>اتصال «${escapeHtml(ch.name)}» به شبکه‌های اجتماعی و ویدیو</b>\nپلتفرم مورد نظر را انتخاب کنید تا شناسه مقصد و ارسال خودکار آن را تنظیم نمایید:`,
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function sendChannelSocialDetail(
+  chatId: number,
+  ch: ChannelConfig,
+  key: SocialPlatformKey
+): Promise<void> {
+  const g = SOCIAL_GUIDE_MAP[key];
+  const tokenOk = getSocialTokenConfigured(key);
+  const rel = ch.socialRelays?.[key] ?? { enabled: false, target: "" };
+  const stepsText = g.steps.map((s, idx) => `${idx + 1}. ${escapeHtml(s)}`).join("\n");
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    text: [
+      `${g.emoji} <b>اتصال «${escapeHtml(ch.name)}» به ${g.nameFa}</b>`,
+      "",
+      `🔌 درگاه سرور (${g.envName}): <b>${tokenOk ? "✅ متصل" : "⚠️ ثبت‌نشده (در پنل وب قابل ثبت)"}</b>`,
+      `📡 وضعیت در این کانال: <b>${rel.enabled && rel.target ? "✅ فعال" : "⬜ غیرفعال"}</b>`,
+      `🎯 شناسه مقصد: <code>${escapeHtml(rel.target || "تنظیم نشده")}</code>`,
+      `📎 شرط رسانه: ${escapeHtml(g.mediaRequirementLabel)}`,
+      "",
+      "<b>مراحل اتصال:</b>",
+      stepsText,
+    ].join("\n"),
+    parse_mode: "HTML",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {
+            text: rel.enabled ? "⬜ غیرفعال‌کردن برای این کانال" : "✅ فعال‌کردن برای این کانال",
+            callback_data: `chsoc:tog:${key}`,
+          },
+        ],
+        [{ text: "✏️ ثبت / تغییر شناسه مقصد", callback_data: `chsoc:target:${key}` }],
+        [{ text: "🧪 تست اتصال", callback_data: `chsoc:test:${key}` }],
+        [{ text: "🔙 بازگشت به لیست شبکه‌ها", callback_data: "chcfg:social" }],
+      ],
+    },
+  });
+}
+
+async function sendSocialOverview(chatId: number): Promise<void> {
+  const socialMods = runtimeConfig.socialModules ?? createDefaultStudioConfig().socialModules!;
+  const lines = SOCIAL_PLATFORM_GUIDES.map((g) => {
+    const tokenOk = getSocialTokenConfigured(g.key);
+    const modOn = socialMods[g.key];
+    const st = !modOn
+      ? "⬜ غیرفعال در پنل"
+      : tokenOk
+        ? "🟢 توکن ثبت‌شده"
+        : "🟡 نیازمند توکن / Worker";
+    return `${g.emoji} <b>${g.nameFa}</b> — ${st}`;
+  });
+
+  const rows: OutboundInlineButton[][] = [];
+  for (let i = 0; i < SOCIAL_PLATFORM_GUIDES.length; i += 2) {
+    const slice = SOCIAL_PLATFORM_GUIDES.slice(i, i + 2);
+    rows.push(
+      slice.map((g) => ({
+        text: `${g.emoji} ${g.nameFa}`,
+        callback_data: `soc:guide:${g.key}`,
+      }))
+    );
+  }
+  rows.push([{ text: "🌐 پیام‌رسان‌های داخلی", callback_data: "menu:messengers" }]);
+  rows.push([{ text: "🔙 بازگشت به منوی اصلی", callback_data: "menu:home" }]);
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    text: `📱 <b>شبکه‌های اجتماعی و پلتفرم‌های ویدیویی</b>\n\n${lines.join("\n")}\n\nبرای دیدن راهنمای اتصال، محدودیت‌های رسانه و روشن/خاموش کردن هر پلتفرم، دکمه آن را بزنید:`,
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function sendSocialGuideMessage(
+  chatId: number,
+  key: SocialPlatformKey,
+  canToggle: boolean
+): Promise<void> {
+  const g = SOCIAL_GUIDE_MAP[key];
+  const socialMods = runtimeConfig.socialModules ?? createDefaultStudioConfig().socialModules!;
+  const modOn = socialMods[key];
+  const tokenOk = getSocialTokenConfigured(key);
+  const steps = g.steps.map((s, i) => `${i + 1}. ${escapeHtml(s)}`).join("\n");
+
+  const rows: OutboundInlineButton[][] = [];
+  if (canToggle) {
+    rows.push([
+      {
+        text: modOn ? `⬜ غیرفعال‌کردن ${g.nameFa}` : `✅ فعال‌کردن ${g.nameFa}`,
+        callback_data: `soc:toggle:${key}`,
+      },
+    ]);
+  }
+  rows.push([{ text: "🔙 لیست شبکه‌های اجتماعی", callback_data: "soc:overview" }]);
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    text: [
+      `${g.emoji} <b>راهنمای اتصال به ${g.nameFa}</b>`,
+      "",
+      `• پروتکل: <b>${escapeHtml(g.modeLabel)}</b>`,
+      `• وضعیت ماژول: <b>${modOn ? "✅ فعال" : "⬜ غیرفعال"}</b>`,
+      `• کلید سرور: <code>${g.envName}</code> (${tokenOk ? "✅ ثبت‌شده" : "⚠️ ثبت‌نشده"})`,
+      `• شرط رسانه: ${escapeHtml(g.mediaRequirementLabel)}`,
+      `• حداکثر طول کپشن: <b>${g.maxTextLength}</b> کاراکتر`,
+      "",
+      "<b>مراحل راه‌اندازی:</b>",
+      steps,
+    ].join("\n"),
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function sendSchedulerMenu(chatId: number): Promise<void> {
+  const jobs = scheduledJobs.slice(0, 6);
+  const lines =
+    jobs.length > 0
+      ? jobs.map((j) => {
+          const nextStr = new Date(j.nextRunAt).toLocaleString("fa-IR", {
+            hour: "2-digit",
+            minute: "2-digit",
+            month: "short",
+            day: "numeric",
+          });
+          const modeLabel =
+            j.kind === "recurring"
+              ? `🔁 هر ${j.repeatIntervalMinutes} دقیقه`
+              : `⏱ با تاخیر`;
+          return `${j.paused ? "⏸" : "▶️"} <b>${escapeHtml(j.channelNames.join("، "))}</b> (${modeLabel})\n   موعد: <b>${escapeHtml(nextStr)}</b> · اجرا: ${j.runCount} بار · <i>${escapeHtml(j.rawText.slice(0, 38))}</i>`;
+        })
+      : ["هنوز هیچ پیام زمان‌بندی‌شده‌ای در صف نیست."];
+
+  const rows: OutboundInlineButton[][] = [
+    [
+      { text: "⏱ ثبت ارسال با تاخیر", callback_data: "sched:new_delay" },
+      { text: "🔁 ثبت ارسال تکرارشونده", callback_data: "sched:new_repeat" },
+    ],
+  ];
+
+  for (const j of jobs.slice(0, 4)) {
+    rows.push([
+      {
+        text: `${j.paused ? "▶️ ادامه" : "⏸ توقف"} (${j.channelNames[0]?.slice(0, 12) || j.id})`,
+        callback_data: `sched:tog:${j.id.slice(0, 44)}`,
+      },
+      { text: "🚀 اجرا الان", callback_data: `sched:run:${j.id.slice(0, 44)}` },
+      { text: "🗑 حذف", callback_data: `sched:del:${j.id.slice(0, 44)}` },
+    ]);
+  }
+  rows.push([{ text: "🔄 بروزرسانی لیست", callback_data: "sched:list" }]);
+  rows.push([{ text: "🔙 بازگشت به منوی اصلی", callback_data: "menu:home" }]);
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatId,
+    text: [
+      "⏰ <b>مدیریت صف زمان‌بندی و ارسال تکرارشونده</b>",
+      "",
+      ...lines,
+      "",
+      "<b>دستورهای سریع:</b>",
+      "• <code>/delay 30 | متن پیام</code> (ارسال ۳۰ دقیقه دیگر)",
+      "• <code>/repeat 120 | متن پیام</code> (ارسال خودکار هر ۲ ساعت)",
+    ].join("\n"),
     parse_mode: "HTML",
     reply_markup: { inline_keyboard: rows },
   });
@@ -1721,7 +3468,9 @@ async function publishPostToChannel(
   rawText: string,
   source: "web" | "telegram",
   media?: InboundMedia,
-  watermarkedBuffer?: MediaBufferAttachment
+  watermarkedBuffer?: MediaBufferAttachment,
+  mediaUrl?: string,
+  boldFirstLineOverride?: boolean
 ): Promise<string> {
   const hasMedia = Boolean(media);
   const formatted = formatCaption({
@@ -1730,6 +3479,7 @@ async function publishPostToChannel(
     defaultChannelSignature: runtimeConfig.defaultChannelSignature,
     messenger: "telegram",
     hasMedia,
+    boldFirstLine: boldFirstLineOverride,
   });
 
   if (!hasMedia && !formatted.output.trim()) {
@@ -1761,17 +3511,38 @@ async function publishPostToChannel(
     (media ? `[رسانه ${media.kind}]` : "[بدون متن]");
 
   if (sent.ok) {
-    const relays =
+    const [domesticRelays, socialRelays] =
       rawText.trim() || hasMedia
-        ? await dispatchDomesticRelays({
-            rawText,
-            hasMedia,
-            channel: ch,
-            defaultSignature: runtimeConfig.defaultChannelSignature,
-            mediaKind: media?.kind,
-            mediaBuffer: watermarkedBuffer,
-          })
-        : [];
+        ? await Promise.all([
+            dispatchDomesticRelays({
+              rawText,
+              hasMedia,
+              channel: ch,
+              defaultSignature: runtimeConfig.defaultChannelSignature,
+              mediaKind: media?.kind,
+              mediaBuffer: watermarkedBuffer,
+            }),
+            dispatchSocialRelays({
+              rawText,
+              hasMedia,
+              channel: ch,
+              defaultSignature: runtimeConfig.defaultChannelSignature,
+              mediaKind: media?.kind,
+              mediaBuffer: watermarkedBuffer,
+              mediaUrl,
+              boldFirstLine: boldFirstLineOverride,
+            }),
+          ])
+        : [[], []];
+    const relays = [...domesticRelays, ...socialRelays];
+    const failedRelays = relays.filter((r) => !r.ok);
+    if (failedRelays.length > 0) {
+      void notifyReportsTopics({
+        category: "relay",
+        title: `خطای ارسال هم‌زمان از کانال ${ch.name}`,
+        detail: failedRelays.map((r) => `${r.messenger}: ${r.detail}`).join(" | "),
+      });
+    }
     recordRuntimePublication({
       source,
       channelId: ch.id,
@@ -1791,6 +3562,11 @@ async function publishPostToChannel(
   }
   const rawErr = sent.description || "خطا در ارسال به تلگرام";
   console.warn(`[dastyar] Telegram publish failed (${ch.chatId} / ${ch.name}): ${rawErr}`);
+  void notifyReportsTopics({
+    category: "publish",
+    title: `عدم موفقیت ارسال به ${ch.name}`,
+    detail: `${ch.chatId} -> ${rawErr}`,
+  });
   recordRuntimePublication({
     source,
     channelId: ch.id,
@@ -1929,6 +3705,133 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       return;
     }
 
+    if (data === "menu:routing") {
+      await sendRoutingModeMenu(chatId, session);
+      return;
+    }
+
+    if (data === "rt:topics") {
+      await sendForumTopicsOverview(chatId);
+      return;
+    }
+
+    if (data === "rt:autosetup") {
+      session.pendingAction = { type: "setup_forum_group" };
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text: [
+          "🪄 <b>ساخت و اتصال خودکار همه تاپیک‌ها در گروه تلگرام</b>",
+          "",
+          "۱. یک گروه بسازید، از تنظیمات گروه گزینه <b>Topics</b> را روشن کنید و ربات را با دسترسی <b>Manage Topics</b> ادمین نمایید.",
+          "۲. سپس یکی از دو کار را انجام دهید:",
+          "  • همین‌جا <b>شناسه عددی گروه</b> (مثل <code>-1001234567890</code>) را ارسال کنید، یا",
+          "  • مستقیماً داخل خود گروه دستور <code>/setupgroup</code> را بفرستید (راحت‌ترین روش!).",
+        ].join("\n"),
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    if (data.startsWith("rt:unbind:")) {
+      const bindId = data.slice("rt:unbind:".length);
+      runtimeConfig.topicForumBindings = getForumTopicBindings().filter((b) => b.id !== bindId);
+      persistRuntimeConfig();
+      await sendForumTopicsOverview(chatId);
+      return;
+    }
+
+    if (data.startsWith("rt:mode:")) {
+      const nextMode = data.slice("rt:mode:".length) as TopicRoutingMode;
+      if (nextMode === "defaults" || nextMode === "ask" || nextMode === "auto") {
+        session.routingMode = nextMode;
+        session.activeGroupName = undefined;
+      }
+      await sendRoutingModeMenu(chatId, session);
+      return;
+    }
+
+    if (data.startsWith("rt:grp:")) {
+      const idx = Number(data.slice("rt:grp:".length));
+      const groups = collectChannelGroups(runtimeConfig.channels);
+      const picked = Number.isInteger(idx) ? groups[idx] : undefined;
+      if (picked) {
+        session.routingMode = "group";
+        session.activeGroupName = picked.name;
+      }
+      await sendRoutingModeMenu(chatId, session);
+      return;
+    }
+
+    if (data.startsWith("pubpick:")) {
+      prunePendingPublishPicks();
+      const parts = data.split(":");
+      const pickId = parts[1] || "";
+      const choice = parts[2] || "";
+      const pick = pendingPublishPicks.get(pickId);
+      if (!pick) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: "⌛ زمان انتخاب گروه برای این پیام به پایان رسیده است. لطفاً پیام را دوباره بفرستید.",
+        });
+        return;
+      }
+      if (pick.userId !== userId) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: "⛔ فقط فرستنده پیام می‌تواند مقصد انتشار را تأیید کند.",
+        });
+        return;
+      }
+      pendingPublishPicks.delete(pickId);
+
+      if (choice === "cancel") {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: "❌ انتشار پیام لغو شد.",
+          reply_to_message_id: pick.messageId,
+          allow_sending_without_reply: true,
+        });
+        return;
+      }
+
+      let targets: ChannelConfig[] = [];
+      let badge = "";
+      if (choice === "all") {
+        targets = runtimeConfig.channels;
+        badge = `همه کانال‌ها (${targets.length})`;
+      } else if (choice === "def") {
+        const defs = runtimeConfig.channels.filter((c) => c.isDefault);
+        targets = defs.length > 0 ? defs : runtimeConfig.channels.slice(0, 1);
+        badge = "کانال‌های پیش‌فرض";
+      } else if (choice === "g") {
+        const idx = Number(parts[3]);
+        const groups = collectChannelGroups(runtimeConfig.channels);
+        const pickedGrp = Number.isInteger(idx) ? groups[idx] : undefined;
+        if (pickedGrp) {
+          targets = getChannelsForGroup(runtimeConfig.channels, pickedGrp.name);
+          badge = `گروه «${pickedGrp.name}»`;
+        }
+      }
+
+      if (targets.length === 0) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: "⚠️ در این انتخاب هیچ کانالی برای انتشار یافت نشد.",
+        });
+        return;
+      }
+
+      await executePreviewAndPublishPipeline({
+        chatId,
+        replyToMessageId: pick.messageId,
+        rawText: pick.rawText,
+        inboundMedia: pick.inboundMedia,
+        targets,
+        routingBadge: badge,
+      });
+      return;
+    }
+
     if (data.startsWith("def:toggle:")) {
       const chId = data.slice("def:toggle:".length);
       const found = runtimeConfig.channels.find((c) => c.id === chId);
@@ -1936,6 +3839,54 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
         found.isDefault = !found.isDefault;
       }
       await sendDefaultChannelsMenu(chatId);
+      return;
+    }
+
+    if (data === "chcfg:groups") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      await sendChannelGroupsMenu(chatId, ch);
+      return;
+    }
+
+    if (data.startsWith("chgrp:tog:")) {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      const idx = Number(data.slice("chgrp:tog:".length));
+      const known = getAllKnownGroupNamesForChannel(ch);
+      const grpName = Number.isInteger(idx) ? known[idx] : undefined;
+      if (grpName) {
+        const curr = normalizeTopicGroupList(ch.topicGroups);
+        const exists = curr.some((g) => g.toLowerCase() === grpName.toLowerCase());
+        ch.topicGroups = exists
+          ? curr.filter((g) => g.toLowerCase() !== grpName.toLowerCase())
+          : normalizeTopicGroupList([...curr, grpName]);
+      }
+      await sendChannelGroupsMenu(chatId, ch);
+      return;
+    }
+
+    if (data === "chgrp:custom") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      session.pendingAction = { type: "add_channel_group", channelId: ch.id };
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text: `🏷 نام گروه موضوعی دلخواه برای <b>${escapeHtml(ch.name)}</b> را ارسال کنید (مثلاً: <code>سیاسی</code> یا <code>اخبار فوری</code>):`,
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    if (data === "chgrp:keywords") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      session.pendingAction = { type: "edit_channel_keywords", channelId: ch.id };
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text: `🔑 کلیدواژه‌های هدایت خودکار برای <b>${escapeHtml(ch.name)}</b> را با ویرگول (، یا ,) جدا کرده و ارسال کنید (مثلاً: <code>مجلس، دولت، انتخابات</code>).\nبرای پاک‌کردن همه کلیدواژه‌ها کلمه <code>خالی</code> را بفرستید:`,
+        parse_mode: "HTML",
+      });
       return;
     }
 
@@ -2413,6 +4364,149 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       return;
     }
 
+    if (data === "chcfg:headline") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      ch.boldFirstLine = !(ch.boldFirstLine !== false);
+      await sendScreen(
+        chatId,
+        "channel_menu",
+        `📰 تیتر بولد خودکار خط اول برای <b>${escapeHtml(ch.name)}</b>: <b>${ch.boldFirstLine ? "فعال شد" : "خاموش شد"}</b>.\n\n${formatChannelCardHeader(ch)}`
+      );
+      return;
+    }
+
+    if (data === "chcfg:social") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      await sendChannelSocialListMenu(chatId, ch);
+      return;
+    }
+
+    if (data.startsWith("chsoc:open:")) {
+      const ch = getSelectedChannel(session);
+      const key = data.slice("chsoc:open:".length) as SocialPlatformKey;
+      if (ch && SOCIAL_GUIDE_MAP[key]) {
+        await sendChannelSocialDetail(chatId, ch, key);
+      }
+      return;
+    }
+
+    if (data.startsWith("chsoc:tog:")) {
+      const ch = getSelectedChannel(session);
+      const key = data.slice("chsoc:tog:".length) as SocialPlatformKey;
+      if (ch && SOCIAL_GUIDE_MAP[key]) {
+        if (!ch.socialRelays) {
+          ch.socialRelays = createDefaultChannel(ch.id, ch.name, ch.chatId).socialRelays!;
+        }
+        ch.socialRelays[key].enabled = !ch.socialRelays[key].enabled;
+        await sendChannelSocialDetail(chatId, ch, key);
+      }
+      return;
+    }
+
+    if (data.startsWith("chsoc:target:")) {
+      const ch = getSelectedChannel(session);
+      const key = data.slice("chsoc:target:".length) as SocialPlatformKey;
+      if (ch && SOCIAL_GUIDE_MAP[key]) {
+        const g = SOCIAL_GUIDE_MAP[key];
+        session.pendingAction = { type: "edit_social_target", channelId: ch.id, platform: key };
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: `${g.emoji} شناسه مقصد <b>${g.nameFa}</b> برای کانال «${escapeHtml(ch.name)}» را بفرستید.\nمثال: <code>${escapeHtml(g.targetPlaceholder)}</code>\nبرای خاموش‌کردن کلمه <code>خاموش</code> را ارسال کنید.`,
+          parse_mode: "HTML",
+        });
+      }
+      return;
+    }
+
+    if (data.startsWith("chsoc:test:")) {
+      const ch = getSelectedChannel(session);
+      const key = data.slice("chsoc:test:".length) as SocialPlatformKey;
+      if (ch && SOCIAL_GUIDE_MAP[key]) {
+        const target = ch.socialRelays?.[key]?.target.trim() || "";
+        if (!target) {
+          await callTelegramApi("sendMessage", {
+            chat_id: chatId,
+            text: "⚠️ ابتدا شناسه مقصد این شبکه را ثبت کنید.",
+          });
+          return;
+        }
+        const outcome = await testSocialConnection({ key, target });
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: `${outcome.ok ? "✅" : "❌"} <b>تست ${escapeHtml(outcome.messenger)}:</b> ${escapeHtml(outcome.detail)}`,
+          parse_mode: "HTML",
+        });
+      }
+      return;
+    }
+
+    if (data === "menu:schedule" || data === "sched:list") {
+      await sendSchedulerMenu(chatId);
+      return;
+    }
+
+    if (data === "sched:new_delay" || data === "sched:new_repeat") {
+      const kind = data === "sched:new_repeat" ? "recurring" : "delay";
+      session.pendingAction = { type: "create_delayed_post", kind };
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text:
+          kind === "recurring"
+            ? "🔁 <b>ثبت پیام تکرارشونده</b>\nبازه تکرار به دقیقه و متن پیام را با خط عمودی (<code>|</code>) بفرستید:\nمثال:\n<code>60 | یادآوری عضویت در کانال ما</code>"
+            : "⏱ <b>ثبت ارسال با تاخیر</b>\nتاخیر به دقیقه و متن پیام را با خط عمودی (<code>|</code>) بفرستید:\nمثال:\n<code>30 | تیتر خبر فوری و متن کامل</code>",
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    if (data.startsWith("sched:tog:")) {
+      const id = data.slice("sched:tog:".length);
+      toggleScheduledJob(id);
+      await sendSchedulerMenu(chatId);
+      return;
+    }
+
+    if (data.startsWith("sched:run:")) {
+      const id = data.slice("sched:run:".length);
+      await runScheduledJobNow(id);
+      await sendSchedulerMenu(chatId);
+      return;
+    }
+
+    if (data.startsWith("sched:del:")) {
+      const id = data.slice("sched:del:".length);
+      deleteScheduledJob(id);
+      await sendSchedulerMenu(chatId);
+      return;
+    }
+
+    if (data === "soc:overview") {
+      await sendSocialOverview(chatId);
+      return;
+    }
+
+    if (data.startsWith("soc:guide:")) {
+      const key = data.slice("soc:guide:".length) as SocialPlatformKey;
+      if (SOCIAL_GUIDE_MAP[key]) {
+        await sendSocialGuideMessage(chatId, key, true);
+      }
+      return;
+    }
+
+    if (data.startsWith("soc:toggle:")) {
+      const key = data.slice("soc:toggle:".length) as SocialPlatformKey;
+      if (SOCIAL_GUIDE_MAP[key]) {
+        if (!runtimeConfig.socialModules) {
+          runtimeConfig.socialModules = { ...createDefaultStudioConfig().socialModules! };
+        }
+        runtimeConfig.socialModules[key] = !runtimeConfig.socialModules[key];
+        await sendSocialGuideMessage(chatId, key, true);
+      }
+      return;
+    }
+
     if (data === "menu:messengers") {
       await sendMessengersOverview(chatId);
       return;
@@ -2642,17 +4736,242 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
   const msg = update.message;
   const userId = msg?.from?.id;
   const chatId = msg?.chat?.id;
+  const chatType = msg?.chat?.type;
+  const threadId = msg?.message_thread_id ?? 0;
   const text = (msg?.text || msg?.caption || "").trim();
   const inboundMedia = extractInboundMedia(msg);
   const hasAttachment = Boolean(inboundMedia);
-  if (!userId || !chatId || msg?.chat?.type !== "private" || (!text && !hasAttachment)) return;
+  if (!userId || !chatId || (!text && !hasAttachment)) return;
 
   const username = msg.from?.username || String(userId);
+
+  // Telegram Groups / Supergroups (including Forum Topics)
+  if (chatType === "group" || chatType === "supergroup") {
+    if (/^\/setupgroup(?:@\w+)?(?:\s|$)/i.test(text)) {
+      if (!(await isAuthorizedGroupSender(chatId, userId))) {
+        return;
+      }
+      const res = await setupGroupForumTopics({ targetChatId: chatId, onlyMissing: true });
+      if (!res.ok) {
+        const stepsText =
+          res.steps && res.steps.length > 0
+            ? "\n\n<b>مراحل اصلاح:</b>\n" + res.steps.map((s, idx) => `${idx + 1}. ${escapeHtml(s)}`).join("\n")
+            : "";
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          message_thread_id: threadId > 0 ? threadId : undefined,
+          reply_to_message_id: msg.message_id,
+          allow_sending_without_reply: true,
+          text: `⚠️ ${escapeHtml(res.error || "راه‌اندازی ناموفق بود.")}${stepsText}`,
+          parse_mode: "HTML",
+        });
+        return;
+      }
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        message_thread_id: threadId > 0 ? threadId : undefined,
+        reply_to_message_id: msg.message_id,
+        allow_sending_without_reply: true,
+        text: [
+          `🎉 <b>راه‌اندازی خودکار تاپیک‌های گروه «${escapeHtml(res.chatTitle || "")}» انجام شد!</b>`,
+          `• ساخته شده: <b>${res.createdCount}</b> · قبلاً موجود: <b>${res.skippedCount}</b>`,
+          "",
+          ...res.summaryLines.slice(0, 25).map((l) => escapeHtml(l)),
+        ].join("\n"),
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    if (/^\/status(?:@\w+)?(?:\s|$)/i.test(text)) {
+      if (!(await isAuthorizedGroupSender(chatId, userId))) return;
+      await sendBotDiagnosticsStatus(chatId, threadId > 0 ? threadId : undefined);
+      return;
+    }
+
+    const bindMatch = /^\/bindtopic(?:@\w+)?(?:\s+([\s\S]+))?$/i.exec(text);
+    if (bindMatch) {
+      if (!(await isAuthorizedGroupSender(chatId, userId))) {
+        return;
+      }
+      const groupName = normalizeTopicGroupName(bindMatch[1] || "");
+      const groups = collectChannelGroups(runtimeConfig.channels);
+      if (!groupName) {
+        const existingHint =
+          groups.length > 0
+            ? groups.map((g) => `• <code>/bindtopic ${escapeHtml(g.name)}</code> (${g.count} کانال)`).join("\n")
+            : "• <code>/bindtopic سیاسی</code>\n• <code>/bindtopic ورزشی</code>";
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          message_thread_id: threadId > 0 ? threadId : undefined,
+          reply_to_message_id: msg.message_id,
+          allow_sending_without_reply: true,
+          text: `🔗 <b>اتصال این تاپیک به دسته موضوعی</b>\n\nنام دسته را بعد از دستور بنویسید:\n${existingHint}`,
+          parse_mode: "HTML",
+        });
+        return;
+      }
+
+      const topicTitle =
+        msg.reply_to_message?.forum_topic_created?.name ||
+        msg.forum_topic_created?.name ||
+        (threadId > 0 ? `تاپیک #${threadId}` : "گفت‌وگوی عمومی گروه");
+      const chatTitle = msg.chat?.title || `گروه ${chatId}`;
+      const existingList = getForumTopicBindings();
+      const filtered = existingList.filter(
+        (b) => !(String(b.chatId) === String(chatId) && Number(b.threadId) === Number(threadId))
+      );
+      const nextBinding: ForumTopicBinding = {
+        id: `ft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        chatId: String(chatId),
+        chatTitle: chatTitle.slice(0, 100),
+        threadId,
+        topicTitle: topicTitle.slice(0, 80),
+        groupName,
+        targetType: "group",
+      };
+      runtimeConfig.topicForumBindings = [...filtered, nextBinding].slice(0, 80);
+      persistRuntimeConfig();
+
+      const matchedChannels = getChannelsForGroup(runtimeConfig.channels, groupName);
+      recordRuntimeEvent({
+        telegramUserId: userId,
+        username,
+        kind: "command",
+        summary: `اتصال تاپیک ${topicTitle} به گروه ${groupName}`,
+      });
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        message_thread_id: threadId > 0 ? threadId : undefined,
+        reply_to_message_id: msg.message_id,
+        allow_sending_without_reply: true,
+        text: [
+          `✅ <b>این تاپیک با موفقیت به دسته «${escapeHtml(groupName)}» متصل شد!</b>`,
+          "",
+          `• نام گروه: <b>${escapeHtml(chatTitle)}</b>`,
+          `• تاپیک: <b>${escapeHtml(topicTitle)}</b>`,
+          `• کانال‌های مقصد متصل به این دسته: <b>${matchedChannels.length}</b> کانال`,
+          matchedChannels.length > 0
+            ? matchedChannels.map((c) => `  ↳ 📡 ${escapeHtml(c.name)}`).join("\n")
+            : "⚠️ هنوز کانالی عضو دسته «" + escapeHtml(groupName) + "» نیست؛ در ربات (/channels) یا پنل وب کانال‌ها را به این دسته اضافه کنید.",
+          "",
+          "از این لحظه هر خبر، عکس یا ویدیویی که ادمین در این تاپیک بفرستد/فوروارد کند، پس از پاکسازی و درج امضا و واترمارک، مستقیم در همه کانال‌های این دسته منتشر می‌شود.",
+        ].join("\n"),
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    if (/^\/unbindtopic(?:@\w+)?(?:\s|$)/i.test(text)) {
+      if (!(await isAuthorizedGroupSender(chatId, userId))) return;
+      const before = getForumTopicBindings();
+      const after = before.filter(
+        (b) => !(String(b.chatId) === String(chatId) && Number(b.threadId) === Number(threadId))
+      );
+      runtimeConfig.topicForumBindings = after;
+      persistRuntimeConfig();
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        message_thread_id: threadId > 0 ? threadId : undefined,
+        reply_to_message_id: msg.message_id,
+        allow_sending_without_reply: true,
+        text:
+          before.length !== after.length
+            ? "🔓 اتصال این تاپیک با دسته‌های انتشار قطع شد."
+            : "ℹ️ این تاپیک به هیچ دسته‌ای متصل نبود.",
+      });
+      return;
+    }
+
+    if (/^\/topics(?:@\w+)?(?:\s|$)/i.test(text)) {
+      if (!(await isAuthorizedGroupSender(chatId, userId))) return;
+      await sendForumTopicsOverview(chatId, threadId > 0 ? threadId : undefined);
+      return;
+    }
+
+    if (/^\/myid(?:@\w+)?(?:\s|$)/i.test(text)) {
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        message_thread_id: threadId > 0 ? threadId : undefined,
+        reply_to_message_id: msg.message_id,
+        allow_sending_without_reply: true,
+        text: `🪪 شناسه تلگرام شما: <code>${userId}</code> · شناسه این گروه: <code>${chatId}</code>`,
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    // Ignore commands not meant for forum routing
+    if (text.startsWith("/")) return;
+
+    // Check if this chatId + threadId is bound to a topic group / direct channel / reports topic
+    const forumMatch = matchTopicRouting({
+      rawText: text,
+      channels: runtimeConfig.channels,
+      forumBindings: getForumTopicBindings(),
+      chatId,
+      threadId,
+    });
+    if (forumMatch.source !== "forum_topic") {
+      return;
+    }
+    if (forumMatch.forumBinding?.targetType === "reports") {
+      if (await isAuthorizedGroupSender(chatId, userId)) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          message_thread_id: threadId > 0 ? threadId : undefined,
+          reply_to_message_id: msg.message_id,
+          allow_sending_without_reply: true,
+          text: "🩺 این تاپیک مخصوص گزارش خودکار باگ‌ها و خطاهای ربات است و به کانال‌ها ارسال نمی‌شود. برای مشاهده وضعیت زنده دستور /status را ارسال کنید.",
+        });
+      }
+      return;
+    }
+    if (!(await isAuthorizedGroupSender(chatId, userId))) {
+      return;
+    }
+    if (forumMatch.channels.length === 0) {
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        message_thread_id: threadId > 0 ? threadId : undefined,
+        reply_to_message_id: msg.message_id,
+        allow_sending_without_reply: true,
+        text: `⚠️ این تاپیک به «<b>${escapeHtml(forumMatch.matchedGroups[0])}</b>» متصل است، اما هیچ کانالی در آن یافت نشد.`,
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    recordRuntimeEvent({
+      telegramUserId: userId,
+      username,
+      kind: "message",
+      summary: `انتشار از تاپیک گروه (${forumMatch.matchedGroups[0]}) به ${forumMatch.channels.length} کانال`,
+    });
+
+    await executePreviewAndPublishPipeline({
+      chatId,
+      replyToMessageId: msg.message_id || Date.now(),
+      threadId: threadId > 0 ? threadId : undefined,
+      rawText: text,
+      inboundMedia,
+      targets: forumMatch.channels,
+      routingBadge:
+        forumMatch.forumBinding?.targetType === "channel"
+          ? `ارسال مستقیم به «${forumMatch.matchedGroups[0]}»`
+          : `تاپیک گروه «${forumMatch.matchedGroups[0]}»`,
+    });
+    return;
+  }
+
+  if (chatType !== "private") return;
+
   const session: TelegramUserSession = sessions.get(userId) ?? {
     screen: "main_panel",
     workspaceName: runtimeConfig.workspaceName,
     selectedChannelId: runtimeConfig.channels[0]?.id ?? null,
     pendingAction: null,
+    routingMode: "defaults",
   };
   sessions.set(userId, session);
 
@@ -2690,6 +5009,106 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     return;
   }
 
+  if (/^\/mode(?:@\w+)?(?:\s|$)/i.test(text)) {
+    session.pendingAction = null;
+    recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/mode" });
+    await sendRoutingModeMenu(chatId, session);
+    return;
+  }
+
+  if (/^\/topics(?:@\w+)?(?:\s|$)/i.test(text)) {
+    session.pendingAction = null;
+    recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/topics" });
+    await sendForumTopicsOverview(chatId);
+    return;
+  }
+
+  const setupGroupMatch = /^\/setupgroup(?:@\w+)?(?:\s+(\S+))?/i.exec(text);
+  if (setupGroupMatch) {
+    session.pendingAction = null;
+    const rawGroupId = (setupGroupMatch[1] || "").trim();
+    if (!rawGroupId) {
+      session.pendingAction = { type: "setup_forum_group" };
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text: "🪄 لطفاً شناسه عددی گروه تلگرام را بفرستید (مثلاً <code>-1001234567890</code>) یا داخل خود گروه دستور <code>/setupgroup</code> را بنویسید.",
+        parse_mode: "HTML",
+      });
+      return;
+    }
+    const res = await setupGroupForumTopics({ targetChatId: rawGroupId, onlyMissing: true });
+    if (!res.ok) {
+      const stepsText =
+        res.steps && res.steps.length > 0
+          ? "\n\n<b>مراحل:</b>\n" + res.steps.map((s, idx) => `${idx + 1}. ${escapeHtml(s)}`).join("\n")
+          : "";
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text: `⚠️ ${escapeHtml(res.error || "خطا")}${stepsText}`,
+        parse_mode: "HTML",
+      });
+      return;
+    }
+    await callTelegramApi("sendMessage", {
+      chat_id: chatId,
+      text: `✅ <b>تاپیک‌های گروه «${escapeHtml(res.chatTitle || "")}» آماده شدند!</b>\nساخته شده: <b>${res.createdCount}</b> · قبلاً موجود: <b>${res.skippedCount}</b>`,
+      parse_mode: "HTML",
+    });
+    return;
+  }
+
+  if (/^\/schedule(?:@\w+)?(?:\s|$)/i.test(text)) {
+    session.pendingAction = null;
+    await sendSchedulerMenu(chatId);
+    return;
+  }
+
+  const delayCmdMatch = /^\/(?:delay|repeat)(?:@\w+)?\s+([\s\S]+)$/i.exec(text);
+  if (delayCmdMatch) {
+    session.pendingAction = null;
+    const isRepeat = /^\/repeat/i.test(text);
+    const body = delayCmdMatch[1].trim();
+    const parts = body.split("|");
+    const mins = Number.parseInt((parts[0] || "").trim(), 10);
+    const postText = parts.slice(1).join("|").trim();
+    if (!Number.isFinite(mins) || mins < 1 || !postText) {
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text: isRepeat
+          ? "⚠️ فرمت صحیح: <code>/repeat 60 | متن پیام تکرارشونده</code>"
+          : "⚠️ فرمت صحیح: <code>/delay 30 | متن پیام</code>",
+        parse_mode: "HTML",
+      });
+      return;
+    }
+    const created = createScheduledJob({
+      workspaceId: "telegram-bot",
+      ownerUid: `tg_${userId}`,
+      channelIds: runtimeConfig.channels.filter((c) => c.isDefault).map((c) => c.id),
+      rawText: postText,
+      kind: isRepeat ? "recurring" : "delay",
+      delayMinutes: isRepeat ? undefined : mins,
+      repeatIntervalMinutes: isRepeat ? mins : undefined,
+      telegramChatId: chatId,
+    });
+    if (!created.ok) {
+      await callTelegramApi("sendMessage", { chat_id: chatId, text: `⚠️ ${created.error}` });
+      return;
+    }
+    await callTelegramApi("sendMessage", {
+      chat_id: chatId,
+      text: `✅ ${isRepeat ? `ارسال تکرارشونده هر ${mins} دقیقه` : `ارسال با تاخیر ${mins} دقیقه`} برای ${created.job?.channelNames.join("، ")} ثبت شد!`,
+      reply_markup: { inline_keyboard: [[{ text: "⏰ مدیریت صف زمان‌بندی", callback_data: "sched:list" }]] },
+    });
+    return;
+  }
+
+  if (/^\/status(?:@\w+)?(?:\s|$)/i.test(text)) {
+    session.pendingAction = null;
+    await sendBotDiagnosticsStatus(chatId);
+    return;
+  }
+
   if (/^\/messengers(?:@\w+)?(?:\s|$)/i.test(text)) {
     session.pendingAction = null;
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/messengers" });
@@ -2709,7 +5128,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/help" });
     await callTelegramApi("sendMessage", {
       chat_id: chatId,
-      text: `📖 <b>راهنمای سریع ${escapeHtml(runtimeConfig.botName)}</b>\n\n• /menu — 🏠 منوی اصلی\n• /channels — 📡 مدیریت و افزودن کانال‌ها\n• /messengers — 🌐 راهنمای فعال‌سازی پیام‌رسان‌های داخلی\n• /reports — 📊 گزارش جامع انتشار\n• /myid — 🪪 دریافت شناسه عددی تلگرام شما\n• /admin — 🛡 پنل مدیریت کل`,
+      text: `📖 <b>راهنمای سریع ${escapeHtml(runtimeConfig.botName)}</b>\n\n• /menu — 🏠 منوی اصلی\n• /channels — 📡 مدیریت و گروه‌بندی کانال‌ها\n• /mode — 🎯 انتخاب حالت انتشار چندکاناله و موضوعی\n• /setupgroup — 🪄 ساخت خودکار همه تاپیک‌های موضوعی و تک‌کاناله در گروه\n• /topics — 💬 وضعیت تاپیک‌های متصل (Forum Topics)\n• /schedule — ⏰ صف ارسال با تاخیر و تکرارشونده (/delay , /repeat)\n• /messengers — 🌐 راهنمای پیام‌رسان‌های داخلی و شبکه‌های اجتماعی\n• /reports — 📊 گزارش جامع انتشار\n• /status — 🩺 وضعیت سلامت ربات\n• /myid — 🪪 دریافت شناسه عددی تلگرام شما\n• /admin — 🛡 پنل مدیریت کل`,
       parse_mode: "HTML",
     });
     return;
@@ -2937,6 +5356,113 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       return;
     }
 
+    if (action.type === "edit_social_target") {
+      const ch = runtimeConfig.channels.find((c) => c.id === action.channelId);
+      if (ch) {
+        if (!ch.socialRelays) {
+          ch.socialRelays = createDefaultChannel(ch.id, ch.name, ch.chatId).socialRelays!;
+        }
+        if (text === "خاموش") {
+          ch.socialRelays[action.platform] = { enabled: false, target: "" };
+        } else {
+          ch.socialRelays[action.platform] = { enabled: true, target: text.slice(0, 160) };
+        }
+        await sendChannelSocialDetail(chatId, ch, action.platform);
+      }
+      return;
+    }
+
+    if (action.type === "setup_forum_group") {
+      const candidate = text.trim();
+      if (!isValidTelegramChatId(candidate)) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: "⚠️ فرمت شناسه گروه نامعتبر است. مثال: <code>-1001234567890</code> (یا داخل خود گروه دستور /setupgroup را بفرستید).",
+          parse_mode: "HTML",
+        });
+        return;
+      }
+      const res = await setupGroupForumTopics({ targetChatId: candidate, onlyMissing: true });
+      if (!res.ok) {
+        const stepsText =
+          res.steps && res.steps.length > 0
+            ? "\n\n<b>مراحل:</b>\n" + res.steps.map((s, idx) => `${idx + 1}. ${escapeHtml(s)}`).join("\n")
+            : "";
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: `⚠️ ${escapeHtml(res.error || "خطا")}${stepsText}`,
+          parse_mode: "HTML",
+        });
+        return;
+      }
+      await callTelegramApi("sendMessage", {
+        chat_id: chatId,
+        text: [
+          `🎉 <b>راه‌اندازی گروه «${escapeHtml(res.chatTitle || "")}» با موفقیت انجام شد!</b>`,
+          `• ساخته شده: <b>${res.createdCount}</b> · قبلاً موجود: <b>${res.skippedCount}</b>`,
+          "",
+          ...res.summaryLines.slice(0, 20).map((l) => escapeHtml(l)),
+        ].join("\n"),
+        parse_mode: "HTML",
+      });
+      return;
+    }
+
+    if (action.type === "create_delayed_post") {
+      const parts = text.split("|");
+      const mins = Number.parseInt((parts[0] || "").trim(), 10);
+      const postText = parts.slice(1).join("|").trim();
+      if (!Number.isFinite(mins) || mins < 1 || !postText) {
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          text: "⚠️ فرمت واردشده صحیح نیست. مثال صحیح:\n<code>30 | تیتر خبر و متن کامل</code>",
+          parse_mode: "HTML",
+        });
+        return;
+      }
+      const created = createScheduledJob({
+        workspaceId: "telegram-bot",
+        ownerUid: `tg_${userId}`,
+        channelIds: runtimeConfig.channels.filter((c) => c.isDefault).map((c) => c.id),
+        rawText: postText,
+        kind: action.kind,
+        delayMinutes: action.kind === "delay" ? mins : undefined,
+        repeatIntervalMinutes: action.kind === "recurring" ? mins : undefined,
+        telegramChatId: chatId,
+      });
+      if (!created.ok) {
+        await callTelegramApi("sendMessage", { chat_id: chatId, text: `⚠️ ${created.error}` });
+        return;
+      }
+      await sendSchedulerMenu(chatId);
+      return;
+    }
+
+    if (action.type === "add_channel_group") {
+      const ch = runtimeConfig.channels.find((c) => c.id === action.channelId);
+      if (ch) {
+        const cleanGroup = normalizeTopicGroupName(text);
+        if (cleanGroup) {
+          ch.topicGroups = normalizeTopicGroupList([...(ch.topicGroups ?? []), cleanGroup]);
+        }
+        await sendChannelGroupsMenu(chatId, ch);
+      }
+      return;
+    }
+
+    if (action.type === "edit_channel_keywords") {
+      const ch = runtimeConfig.channels.find((c) => c.id === action.channelId);
+      if (ch) {
+        if (text === "خالی") {
+          ch.routingKeywords = [];
+        } else {
+          ch.routingKeywords = normalizeRoutingKeywordList(text.split(/[،,\n]+/));
+        }
+        await sendChannelGroupsMenu(chatId, ch);
+      }
+      return;
+    }
+
     if (action.type === "rename_workspace") {
       session.workspaceName = text.slice(0, 80);
       runtimeConfig.workspaceName = session.workspaceName;
@@ -2971,9 +5497,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     return;
   }
 
-  const defaults = runtimeConfig.channels.filter((c) => c.isDefault);
-  const targets = defaults.length > 0 ? defaults : runtimeConfig.channels.slice(0, 1);
-  if (targets.length === 0) {
+  if (runtimeConfig.channels.length === 0) {
     await callTelegramApi("sendMessage", {
       chat_id: chatId,
       text: "📡 <b>هنوز کانالی برای انتشار متصل یا همگام‌سازی نشده است</b>\n\n• اگر کانال خود را در پنل وب ثبت کرده‌اید، یک‌بار صفحه پنل وب را باز کنید تا کانال‌ها خودکار همگام شوند؛\n• یا از لیست زیر همین‌جا کانال تلگرام جدید اضافه کنید:",
@@ -2990,92 +5514,101 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     return;
   }
 
+  // Multi-channel & Topic Group Routing in DM
+  const topicMatch = matchTopicRouting({
+    rawText: text,
+    channels: runtimeConfig.channels,
+    forumBindings: getForumTopicBindings(),
+  });
+  const routingMode: TopicRoutingMode = session.routingMode || "defaults";
+  const allGroups = collectChannelGroups(runtimeConfig.channels);
+
+  let effectiveText = text;
+  let targets: ChannelConfig[] = [];
+  let routingBadge = "";
+
+  if (topicMatch.source === "explicit_tag" && topicMatch.channels.length > 0) {
+    targets = topicMatch.channels;
+    effectiveText = topicMatch.cleanedText;
+    routingBadge = `تگ موضوعی (${topicMatch.matchedGroups.join("، ")})`;
+  } else if (routingMode === "group" && session.activeGroupName) {
+    targets = getChannelsForGroup(runtimeConfig.channels, session.activeGroupName);
+    routingBadge = `گروه قفل‌شده «${session.activeGroupName}»`;
+  } else if (routingMode === "auto" && topicMatch.source === "keyword" && topicMatch.channels.length > 0) {
+    targets = topicMatch.channels;
+    routingBadge = `تشخیص خودکار (${topicMatch.matchedKeywords.slice(0, 3).join("، ")})`;
+  } else if (routingMode === "ask" && allGroups.length > 0) {
+    prunePendingPublishPicks();
+    const pickId = Math.random().toString(36).slice(2, 8);
+    pendingPublishPicks.set(pickId, {
+      id: pickId,
+      userId,
+      chatId,
+      messageId: msg.message_id || Date.now(),
+      rawText: text,
+      inboundMedia,
+      createdAt: Date.now(),
+    });
+
+    const pickerRows: OutboundInlineButton[][] = [];
+    for (let i = 0; i < allGroups.length; i += 2) {
+      const pair = allGroups.slice(i, i + 2);
+      pickerRows.push(
+        pair.map((g, offset) => ({
+          text: `🏷 ${g.name} (${g.count})`,
+          callback_data: `pubpick:${pickId}:g:${i + offset}`,
+        }))
+      );
+    }
+    pickerRows.push([
+      { text: "⭐ پیش‌فرض‌ها", callback_data: `pubpick:${pickId}:def` },
+      { text: `📡 همه (${runtimeConfig.channels.length})`, callback_data: `pubpick:${pickId}:all` },
+    ]);
+    pickerRows.push([{ text: "❌ لغو", callback_data: `pubpick:${pickId}:cancel` }]);
+
+    const previewCh = runtimeConfig.channels[0];
+    const previewFmt = formatCaption({
+      rawText: text,
+      channel: previewCh,
+      defaultChannelSignature: runtimeConfig.defaultChannelSignature,
+      messenger: "telegram",
+      hasMedia: Boolean(inboundMedia),
+    });
+    const snippet = (previewFmt.output.trim() || "[رسانه بدون کپشن]").slice(0, 350);
+
+    await callTelegramApi("sendMessage", {
+      chat_id: chatId,
+      text: `🎛 <b>انتخاب مقصد انتشار برای این پیام</b>\n\nپیش‌نمایش (${escapeHtml(previewCh.name)}):\n<blockquote>${snippet}</blockquote>\n\nگروه یا کانال‌های مقصد را انتخاب کنید:`,
+      parse_mode: "HTML",
+      reply_to_message_id: msg.message_id,
+      allow_sending_without_reply: true,
+      reply_markup: { inline_keyboard: pickerRows },
+    });
+    return;
+  }
+
+  if (targets.length === 0) {
+    const defaults = runtimeConfig.channels.filter((c) => c.isDefault);
+    targets = defaults.length > 0 ? defaults : runtimeConfig.channels.slice(0, 1);
+    if (routingMode === "auto" && allGroups.length > 0) {
+      routingBadge = "کانال‌های پیش‌فرض (کلیدواژه‌ای مطابقت نداشت)";
+    }
+  }
+
   recordRuntimeEvent({
     telegramUserId: userId,
     username,
     kind: "message",
-    summary: `ارسال پیام${inboundMedia ? ` (${inboundMedia.kind})` : ""} به ${targets.length} کانال پیش‌فرض`,
+    summary: `ارسال پیام${inboundMedia ? ` (${inboundMedia.kind})` : ""} به ${targets.length} کانال${routingBadge ? ` (${routingBadge})` : ""}`,
   });
 
-  const msgSeed = typeof msg.message_id === "number" ? msg.message_id : Date.now();
-  let downloadedPromise: Promise<MediaBufferInput | null> | null = null;
-  const getDownloadedInbound = () => {
-    if (!inboundMedia) return Promise.resolve(null);
-    if (!downloadedPromise) {
-      downloadedPromise = downloadTelegramFileBuffer(inboundMedia.fileId, inboundMedia.kind);
-    }
-    return downloadedPromise;
-  };
-  const wmCache = new Map<string, Promise<MediaBufferAttachment | undefined>>();
-
-  // 1. Reply directly under the user's message with the transformed output + watermarked media preview
-  const previewChannel = targets[0];
-  const previewFormatted = formatCaption({
-    rawText: text,
-    channel: previewChannel,
-    defaultChannelSignature: runtimeConfig.defaultChannelSignature,
-    messenger: "telegram",
-    hasMedia: Boolean(inboundMedia),
-  });
-  const previewWmBuffer = await prepareWatermarkedMediaForChannel({
-    ch: previewChannel,
+  await executePreviewAndPublishPipeline({
+    chatId,
+    replyToMessageId: msg.message_id || Date.now(),
+    rawText: effectiveText,
     inboundMedia,
-    seed: msgSeed,
-    downloadPromise: getDownloadedInbound,
-    wmCache,
-  });
-
-  if (inboundMedia) {
-    const previewCaption =
-      previewFormatted.output.trim() || "🖼 <i>پیش‌نمایش خروجی ربات (بدون کپشن / امضا)</i>";
-    await sendTelegramMediaPost({
-      chatId,
-      mediaType: inboundMedia.kind,
-      mediaSource: inboundMedia.fileId,
-      mediaBuffer: previewWmBuffer,
-      caption: previewCaption,
-      parseMode: previewFormatted.output.trim() ? previewFormatted.parseMode : "HTML",
-      mediaPosition: previewChannel.mediaPosition || "top",
-      disableWebPagePreview: Boolean(previewChannel.disableWebPagePreview),
-      replyToMessageId: msg.message_id,
-    });
-  } else {
-    const previewText =
-      previewFormatted.output.trim() ||
-      "⚠️ پس از اعمال قواعد پاکسازی و حذف عبارات، متنی برای نمایش باقی نماند.";
-    await callTelegramApi("sendMessage", {
-      chat_id: chatId,
-      text: previewText,
-      parse_mode: "HTML",
-      disable_web_page_preview: Boolean(previewChannel.disableWebPagePreview),
-      reply_to_message_id: msg.message_id,
-      allow_sending_without_reply: true,
-    });
-  }
-
-  // 2. Publish the formatted + watermarked post to all target channels
-  const reportLines: string[] = [];
-  for (const ch of targets) {
-    const chWmBuffer = await prepareWatermarkedMediaForChannel({
-      ch,
-      inboundMedia,
-      seed: msgSeed,
-      downloadPromise: getDownloadedInbound,
-      wmCache,
-    });
-    reportLines.push(await publishPostToChannel(ch, text, "telegram", inboundMedia, chWmBuffer));
-  }
-
-  // 3. Send publish status report also linked to the user's message
-  await callTelegramApi("sendMessage", {
-    chat_id: chatId,
-    text: `📤 <b>گزارش انتشار:</b>\n\n${reportLines.join("\n")}`,
-    parse_mode: "HTML",
-    reply_to_message_id: msg.message_id,
-    allow_sending_without_reply: true,
-    reply_markup: {
-      inline_keyboard: [[{ text: "📊 مشاهده گزارش جامع", callback_data: "menu:reports" }]],
-    },
+    targets,
+    routingBadge,
   });
 }
 
@@ -3163,10 +5696,22 @@ async function runPollingLoop(controller: AbortController): Promise<void> {
         pollingState.running = false;
         pollingState.abortController = null;
         console.warn("[dastyar] Telegram polling stopped due to 409 conflict.");
+        void notifyReportsTopics({
+          category: "polling",
+          title: "توقف Polling بر اثر تداخل 409",
+          detail: pollingState.lastError,
+        });
         break;
       }
       consecutiveErrors += 1;
       pollingState.lastError = res.description || "خطا در دریافت پیام از تلگرام.";
+      if (consecutiveErrors === 3) {
+        void notifyReportsTopics({
+          category: "polling",
+          title: "خطای متوالی دریافت آپدیت‌های تلگرام",
+          detail: pollingState.lastError,
+        });
+      }
       const delayMs = consecutiveErrors >= 3 ? 6_000 : 3_000;
       await sleepWithSignal(delayMs, controller.signal);
       continue;
@@ -3184,6 +5729,11 @@ async function runPollingLoop(controller: AbortController): Promise<void> {
         pollingState.processedCount += 1;
       } catch (err) {
         console.error("[dastyar] Error handling Telegram update:", err);
+        void notifyReportsTopics({
+          category: "runtime",
+          title: "خطا هنگام پردازش پیام ورودی تلگرام",
+          detail: err instanceof Error ? err.message : String(err),
+        });
       }
     }
   }

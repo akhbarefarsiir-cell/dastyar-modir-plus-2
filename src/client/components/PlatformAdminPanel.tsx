@@ -22,6 +22,7 @@ import {
   type ForceSubChannel,
   type MenuScreenConfig,
   type MenuScreenId,
+  type SocialPlatformKey,
   type StudioConfig,
 } from "../../shared/studio";
 import {
@@ -79,6 +80,15 @@ const MODULE_LABELS: Array<{ key: DomesticMessengerKey | "transfer_bots"; label:
   { key: "soroush", label: "سروش پلاس" },
   { key: "igap", label: "آیگپ" },
   { key: "transfer_bots", label: "ربات‌های انتقال" },
+];
+
+const SOCIAL_MODULE_LABELS: Array<{ key: SocialPlatformKey; label: string }> = [
+  { key: "instagram", label: "اینستاگرام" },
+  { key: "youtube", label: "یوتیوب" },
+  { key: "aparat", label: "آپارات" },
+  { key: "tiktok", label: "تیک‌تاک" },
+  { key: "twitter", label: "توییتر (X)" },
+  { key: "virasty", label: "ویراستی" },
 ];
 
 export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
@@ -231,6 +241,7 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
     forceSubscriptionEnabled: platform.forceSubscriptionEnabled,
     reportBackupEnabled: platform.reportBackupEnabled,
     modules: platform.modules,
+    socialModules: platform.socialModules ?? createDefaultStudioConfig().socialModules,
     forceSubChannels,
     screens,
   };
@@ -248,6 +259,7 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
         forceSubscriptionEnabled: next.forceSubscriptionEnabled,
         reportBackupEnabled: next.reportBackupEnabled,
         modules: next.modules,
+        socialModules: next.socialModules ?? platform.socialModules,
       },
       screens: next.screens,
       forceSubChannels: next.forceSubChannels,
@@ -293,6 +305,7 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
       forceSubscriptionEnabled: d.forceSubscriptionEnabled,
       reportBackupEnabled: d.reportBackupEnabled,
       modules: d.modules,
+      socialModules: d.socialModules,
     };
     onPlatformBundleChange({
       platform: nextPlatform,
@@ -713,6 +726,33 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
                       />
                     </label>
                   ))}
+                  {SOCIAL_MODULE_LABELS.map((item) => {
+                    const currentSocial =
+                      draftPlatform.socialModules ?? createDefaultStudioConfig().socialModules!;
+                    return (
+                      <label
+                        key={item.key}
+                        className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2"
+                      >
+                        <span>{item.label}</span>
+                        <input
+                          type="checkbox"
+                          checked={currentSocial[item.key] !== false}
+                          onChange={(e) =>
+                            setDraftPlatform((prev) => ({
+                              ...prev,
+                              socialModules: {
+                                ...(prev.socialModules ??
+                                  createDefaultStudioConfig().socialModules!),
+                                [item.key]: e.target.checked,
+                              },
+                            }))
+                          }
+                          className="h-4 w-4 accent-sky-600"
+                        />
+                      </label>
+                    );
+                  })}
                 </div>
               </section>
             </div>

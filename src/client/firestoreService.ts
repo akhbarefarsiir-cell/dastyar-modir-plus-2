@@ -17,16 +17,21 @@ import {
 import {
   applyDefaultButtonIcons,
   createDefaultStudioConfig,
+  normalizeRoutingKeywordList,
+  normalizeTopicGroupList,
   SCREEN_ORDER,
   type ChannelConfig,
   type ChannelFontPreset,
   type CustomCleanupRule,
   type DomesticMessengerKey,
   type ForceSubChannel,
+  type ForumTopicBinding,
+  type ForumTopicTargetType,
   type MenuScreenConfig,
   type MenuScreenId,
   type NamedCleanupRule,
   type QueueMode,
+  type SocialPlatformKey,
   type WatermarkPosition,
 } from "../shared/studio";
 import {
@@ -64,6 +69,8 @@ export interface WorkspaceDoc {
   language: "fa" | "ar" | "en";
   status: "ACTIVE" | "SUSPENDED";
   modules: Record<DomesticMessengerKey | "transfer_bots", boolean>;
+  socialModules?: Record<SocialPlatformKey, boolean>;
+  topicForumBindings?: ForumTopicBinding[];
 }
 
 export interface PublishedPostDoc {
@@ -117,6 +124,7 @@ export interface PlatformSettingsDoc {
   forceSubscriptionEnabled: boolean;
   reportBackupEnabled: boolean;
   modules: Record<DomesticMessengerKey | "transfer_bots", boolean>;
+  socialModules?: Record<SocialPlatformKey, boolean>;
 }
 
 export interface PlatformAdminMetaDoc {
@@ -198,6 +206,41 @@ function scopeToRule(scope: RuleScopeValue | undefined): NamedCleanupRule {
 function makeDocId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 10);
   return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
+function sanitizeForumBindingsInput(raw: unknown): ForumTopicBinding[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ForumTopicBinding[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const chatId = typeof rec.chatId === "string" ? rec.chatId.trim().slice(0, 64) : "";
+    const groupName = typeof rec.groupName === "string" ? rec.groupName.trim().slice(0, 40) : "";
+    if (!chatId || !groupName) continue;
+    const threadId = Number.isFinite(Number(rec.threadId)) ? Math.max(0, Math.floor(Number(rec.threadId))) : 0;
+    const key = `${chatId}:${threadId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const targetType: ForumTopicTargetType =
+      rec.targetType === "channel" || rec.targetType === "reports" ? rec.targetType : "group";
+    const targetChannelId =
+      typeof rec.targetChannelId === "string" && rec.targetChannelId.trim()
+        ? rec.targetChannelId.trim().slice(0, 128)
+        : undefined;
+    out.push({
+      id: typeof rec.id === "string" && rec.id ? rec.id.slice(0, 48) : makeDocId("ft"),
+      chatId,
+      chatTitle: typeof rec.chatTitle === "string" ? rec.chatTitle.trim().slice(0, 100) : chatId,
+      threadId,
+      topicTitle: typeof rec.topicTitle === "string" ? rec.topicTitle.trim().slice(0, 80) : `تاپیک ${threadId}`,
+      groupName,
+      targetType,
+      ...(targetChannelId ? { targetChannelId } : {}),
+    });
+    if (out.length >= 80) break;
+  }
+  return out;
 }
 
 export async function checkIsAdminUser(user: User): Promise<boolean> {
@@ -282,6 +325,15 @@ export async function ensureDefaultWorkspace(user: User): Promise<WorkspaceDoc> 
           igap: Boolean(d.modules?.igap ?? true),
           transfer_bots: Boolean(d.modules?.transfer_bots ?? true),
         },
+        socialModules: {
+          instagram: Boolean(d.socialModules?.instagram ?? true),
+          youtube: Boolean(d.socialModules?.youtube ?? true),
+          aparat: Boolean(d.socialModules?.aparat ?? true),
+          tiktok: Boolean(d.socialModules?.tiktok ?? true),
+          twitter: Boolean(d.socialModules?.twitter ?? true),
+          virasty: Boolean(d.socialModules?.virasty ?? true),
+        },
+        topicForumBindings: sanitizeForumBindingsInput(d.topicForumBindings),
       };
     }
 
@@ -297,6 +349,8 @@ export async function ensureDefaultWorkspace(user: User): Promise<WorkspaceDoc> 
       language: "fa" as const,
       status: "ACTIVE" as const,
       modules: { ...defaults.modules },
+      socialModules: { ...defaults.socialModules! },
+      topicForumBindings: [] as ForumTopicBinding[],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -311,6 +365,8 @@ export async function ensureDefaultWorkspace(user: User): Promise<WorkspaceDoc> 
       language: docData.language,
       status: docData.status,
       modules: docData.modules,
+      socialModules: docData.socialModules,
+      topicForumBindings: [],
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -322,7 +378,14 @@ export async function updateWorkspaceDoc(
   patch: Partial<
     Pick<
       WorkspaceDoc,
-      "name" | "defaultSignature" | "supportUsername" | "announcementUsername" | "language" | "modules"
+      | "name"
+      | "defaultSignature"
+      | "supportUsername"
+      | "announcementUsername"
+      | "language"
+      | "modules"
+      | "socialModules"
+      | "topicForumBindings"
     >
   >
 ): Promise<void> {
@@ -341,6 +404,10 @@ export async function updateWorkspaceDoc(
         : {}),
       ...(patch.language !== undefined ? { language: patch.language } : {}),
       ...(patch.modules !== undefined ? { modules: patch.modules } : {}),
+      ...(patch.socialModules !== undefined ? { socialModules: patch.socialModules } : {}),
+      ...(patch.topicForumBindings !== undefined
+        ? { topicForumBindings: sanitizeForumBindingsInput(patch.topicForumBindings) }
+        : {}),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -350,6 +417,7 @@ export async function updateWorkspaceDoc(
 
 export function mapDocToChannel(id: string, d: Record<string, unknown>): ChannelConfig & { verifiedTitle: string } {
   const relays = (d.relays as Record<string, string> | undefined) ?? {};
+  const socialRelays = (d.socialRelays as Record<string, string> | undefined) ?? {};
   const rawCustom = Array.isArray(d.customRules) ? (d.customRules as CustomCleanupRule[]) : [];
   const customRules: CustomCleanupRule[] = rawCustom
     .slice(0, 20)
@@ -373,6 +441,8 @@ export function mapDocToChannel(id: string, d: Record<string, unknown>): Channel
     name: String(d.name ?? ""),
     chatId: String(d.chatId ?? ""),
     isDefault: Boolean(d.isDefault),
+    topicGroups: normalizeTopicGroupList(d.topicGroups),
+    routingKeywords: normalizeRoutingKeywordList(d.routingKeywords),
     queueMode: (d.queueMode as QueueMode) || "IMMEDIATE",
     useDefaultSignature: Boolean(d.useDefaultSignature ?? true),
     signature: String(d.signature ?? ""),
@@ -381,6 +451,7 @@ export function mapDocToChannel(id: string, d: Record<string, unknown>): Channel
         ? d.signaturePosition
         : "end",
     mediaPosition: d.mediaPosition === "bottom" ? "bottom" : "top",
+    boldFirstLine: d.boldFirstLine !== false,
     verifiedTitle: String(d.verifiedTitle ?? ""),
     cleanup: {
       generalBundle: Boolean(d.generalCleanup ?? true),
@@ -421,6 +492,14 @@ export function mapDocToChannel(id: string, d: Record<string, unknown>): Channel
       soroush: { enabled: Boolean(relays.soroush), target: relays.soroush || "" },
       igap: { enabled: Boolean(relays.igap), target: relays.igap || "" },
     },
+    socialRelays: {
+      instagram: { enabled: Boolean(socialRelays.instagram), target: socialRelays.instagram || "" },
+      youtube: { enabled: Boolean(socialRelays.youtube), target: socialRelays.youtube || "" },
+      aparat: { enabled: Boolean(socialRelays.aparat), target: socialRelays.aparat || "" },
+      tiktok: { enabled: Boolean(socialRelays.tiktok), target: socialRelays.tiktok || "" },
+      twitter: { enabled: Boolean(socialRelays.twitter), target: socialRelays.twitter || "" },
+      virasty: { enabled: Boolean(socialRelays.virasty), target: socialRelays.virasty || "" },
+    },
   };
 }
 
@@ -453,11 +532,14 @@ export async function createWorkspaceChannel(
     name: cleanName,
     chatId: cleanChatId,
     isDefault: input.isDefault,
+    topicGroups: [] as string[],
+    routingKeywords: [] as string[],
     queueMode: "IMMEDIATE" as QueueMode,
     useDefaultSignature: true,
     signature: "",
     signaturePosition: "end" as const,
     mediaPosition: "top" as const,
+    boldFirstLine: true,
     verifiedTitle: cleanVerified,
     generalCleanup: true,
     removeTelegramIds: "line" as RuleScopeValue,
@@ -478,6 +560,14 @@ export async function createWorkspaceChannel(
     silentMode: false,
     disableWebPagePreview: false,
     relays: { rubika: "", bale: "", eitaa: "", soroush: "", igap: "" },
+    socialRelays: {
+      instagram: "",
+      youtube: "",
+      aparat: "",
+      tiktok: "",
+      twitter: "",
+      virasty: "",
+    },
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -494,16 +584,20 @@ export async function saveWorkspaceChannel(
   channel: ChannelConfig & { verifiedTitle?: string }
 ): Promise<void> {
   const path = `workspaces/${workspaceId}/channels/${channel.id}`;
+  const sr = channel.socialRelays;
   try {
     await updateDoc(doc(db, "workspaces", workspaceId, "channels", channel.id), {
       name: channel.name.trim().slice(0, 100) || "کانال",
       chatId: channel.chatId.trim().slice(0, 64),
       isDefault: channel.isDefault,
+      topicGroups: normalizeTopicGroupList(channel.topicGroups),
+      routingKeywords: normalizeRoutingKeywordList(channel.routingKeywords),
       queueMode: channel.queueMode,
       useDefaultSignature: channel.useDefaultSignature,
       signature: channel.signature.slice(0, 600),
       signaturePosition: channel.signaturePosition || "end",
       mediaPosition: channel.mediaPosition || "top",
+      boldFirstLine: channel.boldFirstLine !== false,
       verifiedTitle: (channel.verifiedTitle || "").slice(0, 140),
       generalCleanup: channel.cleanup.generalBundle,
       removeTelegramIds: ruleToScope(channel.cleanup.rules.telegramIds),
@@ -540,6 +634,14 @@ export async function saveWorkspaceChannel(
         eitaa: channel.relays.eitaa.enabled ? channel.relays.eitaa.target.trim().slice(0, 100) : "",
         soroush: channel.relays.soroush.enabled ? channel.relays.soroush.target.trim().slice(0, 100) : "",
         igap: channel.relays.igap.enabled ? channel.relays.igap.target.trim().slice(0, 100) : "",
+      },
+      socialRelays: {
+        instagram: sr?.instagram?.enabled ? sr.instagram.target.trim().slice(0, 160) : "",
+        youtube: sr?.youtube?.enabled ? sr.youtube.target.trim().slice(0, 160) : "",
+        aparat: sr?.aparat?.enabled ? sr.aparat.target.trim().slice(0, 160) : "",
+        tiktok: sr?.tiktok?.enabled ? sr.tiktok.target.trim().slice(0, 160) : "",
+        twitter: sr?.twitter?.enabled ? sr.twitter.target.trim().slice(0, 160) : "",
+        virasty: sr?.virasty?.enabled ? sr.virasty.target.trim().slice(0, 160) : "",
       },
       updatedAt: serverTimestamp(),
     });
@@ -636,6 +738,7 @@ export async function loadPublicPlatformBundle(): Promise<{
     forceSubscriptionEnabled: defaults.forceSubscriptionEnabled,
     reportBackupEnabled: defaults.reportBackupEnabled,
     modules: { ...defaults.modules },
+    socialModules: { ...defaults.socialModules! },
   };
 
   try {
@@ -725,6 +828,7 @@ export async function savePlatformConfig(cfg: PlatformSettingsDoc): Promise<void
       forceSubscriptionEnabled: cfg.forceSubscriptionEnabled,
       reportBackupEnabled: cfg.reportBackupEnabled,
       modules: cfg.modules,
+      ...(cfg.socialModules ? { socialModules: cfg.socialModules } : {}),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

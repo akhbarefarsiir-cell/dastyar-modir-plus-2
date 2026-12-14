@@ -1,17 +1,21 @@
-import { ExternalLink, FileText, ImagePlus, Pencil, Send, Trash2, Video, X } from "lucide-react";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Clock, ExternalLink, FileText, ImagePlus, Pause, Pencil, Play, RefreshCw, Send, Trash2, Video, X } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  collectChannelGroups,
   formatCaption,
+  getChannelsForGroup,
   MESSENGER_META,
   QUEUE_MODE_LABELS,
   resolveWatermarkPosition,
   safeExternalUrl,
   SIGNATURE_POSITION_LABELS,
   type ChannelConfig,
+  type ExtendedMessengerKey,
   type FixedWatermarkPosition,
   type MediaPosition,
   type MenuScreenId,
-  type MessengerKey,
+  type ScheduleKind,
+  type ScheduledPublishJobSummary,
   type SignaturePosition,
   type StudioConfig,
 } from "../../shared/studio";
@@ -180,15 +184,34 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [rawText, setRawText] = useState("");
   const [previewScreen, setPreviewScreen] = useState<MenuScreenId>("main_panel");
-  const [previewMessenger, setPreviewMessenger] = useState<MessengerKey>("telegram");
-  const [disablePreview, setDisablePreview] = useState(Boolean(activeChannel?.disableWebPagePreview));
-  const [silentMode, setSilentMode] = useState(Boolean(activeChannel?.silentMode));
-  const [mediaPosition, setMediaPosition] = useState<MediaPosition>(
-    activeChannel?.mediaPosition || "top"
+  const [previewMessenger, setPreviewMessenger] = useState<ExtendedMessengerKey>("telegram");
+  const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>(() =>
+    activeChannel ? [activeChannel.id] : []
   );
-  const [signaturePosition, setSignaturePosition] = useState<SignaturePosition>(
-    activeChannel?.signaturePosition || "end"
-  );
+  const [overrideNoPreview, setOverrideNoPreview] = useState<boolean | null>(null);
+  const [overrideSilentMode, setOverrideSilentMode] = useState<boolean | null>(null);
+  const [overrideBoldFirstLine, setOverrideBoldFirstLine] = useState<boolean | null>(null);
+  const [overrideMediaPosition, setOverrideMediaPosition] = useState<MediaPosition | null>(null);
+  const [overrideSignaturePosition, setOverrideSignaturePosition] =
+    useState<SignaturePosition | null>(null);
+
+  const disablePreview = overrideNoPreview ?? Boolean(activeChannel?.disableWebPagePreview);
+  const silentMode = overrideSilentMode ?? Boolean(activeChannel?.silentMode);
+  const boldFirstLine = overrideBoldFirstLine ?? (activeChannel?.boldFirstLine !== false);
+  const mediaPosition: MediaPosition =
+    overrideMediaPosition ?? activeChannel?.mediaPosition ?? "top";
+  const signaturePosition: SignaturePosition =
+    overrideSignaturePosition ?? activeChannel?.signaturePosition ?? "end";
+
+  // Delay / scheduled / recurring controls
+  const [sendMode, setSendMode] = useState<"immediate" | ScheduleKind>("immediate");
+  const [delayMinutes, setDelayMinutes] = useState(15);
+  const [scheduledRunAt, setScheduledRunAt] = useState("");
+  const [repeatIntervalMinutes, setRepeatIntervalMinutes] = useState(60);
+  const [maxRuns, setMaxRuns] = useState("");
+  const [scheduledJobs, setScheduledJobs] = useState<ScheduledPublishJobSummary[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(false);
+
   const [mediaType, setMediaType] = useState<"photo" | "video" | null>(null);
   const [mediaData, setMediaData] = useState<string>("");
   const [mediaName, setMediaName] = useState<string>("");
@@ -197,18 +220,83 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   const [randomWatermarkSeed, setRandomWatermarkSeed] = useState(0);
   const [busy, setBusy] = useState(false);
 
+  const loadScheduledJobs = useCallback(async () => {
+    setJobsLoading(true);
+    try {
+      const res = await authedFetch("/api/scheduler/jobs");
+      if (!res.ok) return;
+      const data = (await res.json()) as { ok?: boolean; jobs?: ScheduledPublishJobSummary[] };
+      if (data.ok && Array.isArray(data.jobs)) {
+        setScheduledJobs(data.jobs);
+      }
+    } catch {
+      // Ignore transient errors while refreshing scheduler queue.
+    } finally {
+      setJobsLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    setDisablePreview(Boolean(activeChannel?.disableWebPagePreview));
-    setSilentMode(Boolean(activeChannel?.silentMode));
-    setMediaPosition(activeChannel?.mediaPosition || "top");
-    setSignaturePosition(activeChannel?.signaturePosition || "end");
-  }, [
-    activeChannel?.id,
-    activeChannel?.disableWebPagePreview,
-    activeChannel?.silentMode,
-    activeChannel?.mediaPosition,
-    activeChannel?.signaturePosition,
-  ]);
+    void loadScheduledJobs();
+  }, [loadScheduledJobs]);
+
+  useEffect(() => {
+    const validIds = new Set(channels.map((c) => c.id));
+    setSelectedChannelIds((prev) => {
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length > 0) return kept;
+      if (activeChannel && validIds.has(activeChannel.id)) return [activeChannel.id];
+      return channels[0] ? [channels[0].id] : [];
+    });
+  }, [channels, activeChannel]);
+
+  const topicGroups = useMemo(() => collectChannelGroups(channels), [channels]);
+
+  const targetChannels = useMemo(() => {
+    const picked = channels.filter((c) => selectedChannelIds.includes(c.id));
+    if (picked.length > 0) return picked;
+    return activeChannel ? [activeChannel] : [];
+  }, [channels, selectedChannelIds, activeChannel]);
+
+  const toggleChannelSelection = (chId: string) => {
+    setSelectedChannelIds((prev) => {
+      const exists = prev.includes(chId);
+      if (exists) {
+        if (prev.length === 1) return prev;
+        const next = prev.filter((id) => id !== chId);
+        if (activeChannel?.id === chId && next[0]) {
+          onSelectChannel(next[0]);
+        }
+        return next;
+      }
+      onSelectChannel(chId);
+      return [...prev, chId];
+    });
+  };
+
+  const selectChannelGroupPreset = (groupName: string) => {
+    const matched = getChannelsForGroup(channels, groupName);
+    if (matched.length === 0) return;
+    setSelectedChannelIds(matched.map((c) => c.id));
+    onSelectChannel(matched[0].id);
+  };
+
+  const selectDefaultChannelsPreset = () => {
+    const defaults = channels.filter((c) => c.isDefault);
+    const list = defaults.length > 0 ? defaults : channels.slice(0, 1);
+    if (list.length === 0) return;
+    setSelectedChannelIds(list.map((c) => c.id));
+    onSelectChannel(list[0].id);
+  };
+
+  const selectAllChannelsPreset = () => {
+    if (channels.length === 0) return;
+    setSelectedChannelIds(channels.map((c) => c.id));
+    if (!selectedChannelIds.includes(activeChannel?.id ?? "") && channels[0]) {
+      onSelectChannel(channels[0].id);
+    }
+  };
+
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [filterStatus, setFilterStatus] = useState<"ALL" | PublishedPostDoc["status"]>("ALL");
   const [editingPost, setEditingPost] = useState<PublishedPostDoc | null>(null);
@@ -220,10 +308,11 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
       ...activeChannel,
       silentMode,
       disableWebPagePreview: disablePreview,
+      boldFirstLine,
       mediaPosition,
       signaturePosition,
     };
-  }, [activeChannel, silentMode, disablePreview, mediaPosition, signaturePosition]);
+  }, [activeChannel, silentMode, disablePreview, boldFirstLine, mediaPosition, signaturePosition]);
 
   const effectiveMediaUrl = useMemo(() => {
     if (mediaData) return mediaData;
@@ -249,8 +338,9 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
       defaultChannelSignature: defaultSignature,
       messenger: previewMessenger,
       hasMedia: hasAttachedMedia,
+      boldFirstLine,
     });
-  }, [rawText, effectiveChannel, defaultSignature, previewMessenger, hasAttachedMedia]);
+  }, [rawText, effectiveChannel, defaultSignature, previewMessenger, hasAttachedMedia, boldFirstLine]);
 
   const telegramFormatted = useMemo(() => {
     if (!effectiveChannel) return null;
@@ -260,8 +350,9 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
       defaultChannelSignature: defaultSignature,
       messenger: "telegram",
       hasMedia: hasAttachedMedia,
+      boldFirstLine,
     });
-  }, [rawText, effectiveChannel, defaultSignature, hasAttachedMedia]);
+  }, [rawText, effectiveChannel, defaultSignature, hasAttachedMedia, boldFirstLine]);
 
   const filteredPosts = useMemo(
     () => (filterStatus === "ALL" ? posts : posts.filter((p) => p.status === filterStatus)),
@@ -305,117 +396,313 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   };
 
   const handlePublish = async (asDraft: boolean) => {
-    if (!effectiveChannel || !telegramFormatted) return;
+    if (targetChannels.length === 0 || !effectiveChannel || !telegramFormatted) return;
     const cleanRaw = rawText.trim();
-    const cleanOut = telegramFormatted.output.trim();
     if (!cleanRaw && !hasAttachedMedia) {
       setFeedback({ ok: false, text: "متن پیام نمی‌تواند خالی باشد یا باید یک عکس/ویدیو ضمیمه کنید." });
       return;
     }
-    if (!cleanOut && !hasAttachedMedia) {
-      setFeedback({ ok: false, text: "پس از پاکسازی متنی باقی نماند." });
+
+    const perTarget = targetChannels.map((ch) => {
+      const chSilent = overrideSilentMode ?? Boolean(ch.silentMode);
+      const chNoPreview = overrideNoPreview ?? Boolean(ch.disableWebPagePreview);
+      const chBoldFirst = overrideBoldFirstLine ?? (ch.boldFirstLine !== false);
+      const chMediaPos: MediaPosition = overrideMediaPosition ?? ch.mediaPosition ?? "top";
+      const chSigPos: SignaturePosition = overrideSignaturePosition ?? ch.signaturePosition ?? "end";
+      const fmt = formatCaption({
+        rawText,
+        channel: {
+          ...ch,
+          silentMode: chSilent,
+          disableWebPagePreview: chNoPreview,
+          boldFirstLine: chBoldFirst,
+          mediaPosition: chMediaPos,
+          signaturePosition: chSigPos,
+        },
+        defaultChannelSignature: defaultSignature,
+        messenger: "telegram",
+        hasMedia: hasAttachedMedia,
+        boldFirstLine: chBoldFirst,
+      });
+      return {
+        channel: ch,
+        silent: chSilent,
+        noPreview: chNoPreview,
+        boldFirst: chBoldFirst,
+        mediaPos: chMediaPos,
+        fmt,
+        cleanOut: fmt.output.trim(),
+      };
+    });
+
+    const validTargets = hasAttachedMedia
+      ? perTarget
+      : perTarget.filter((t) => t.cleanOut.length > 0);
+
+    if (validTargets.length === 0) {
+      setFeedback({ ok: false, text: "پس از پاکسازی متنی برای ارسال باقی نماند." });
       return;
     }
 
-    const storeRawText = cleanRaw || (effectiveMediaType === "video" ? "[ویدیوی بدون کپشن]" : "[تصویر بدون کپشن]");
-    const storeFormattedText =
-      cleanOut || (effectiveMediaType === "video" ? "[ویدیوی ارسالی]" : "[تصویر ارسالی]");
+    const storeRawText =
+      cleanRaw || (effectiveMediaType === "video" ? "[ویدیوی بدون کپشن]" : "[تصویر بدون کپشن]");
 
     setBusy(true);
     setFeedback(null);
     try {
       if (asDraft) {
-        const created = await createWorkspacePost({
-          workspaceId,
-          ownerId,
-          channelId: effectiveChannel.id,
-          channelName: effectiveChannel.name,
-          chatId: effectiveChannel.chatId,
-          rawText: storeRawText,
-          formattedText: storeFormattedText,
-          status: "DRAFT",
-          telegramMessageId: 0,
-          errorMessage: "",
-        });
-        onPostsChange([created, ...posts]);
-        setRawText("");
-        clearAttachedMedia();
-        setFeedback({ ok: true, text: "پیش‌نویس در فضای کاری شما ذخیره شد." });
-        return;
-      }
-
-      let outboundMediaData = effectiveMediaUrl;
-      let watermarkAppliedOnClient = false;
-      if (
-        hasAttachedMedia &&
-        effectiveMediaType === "photo" &&
-        burnWatermarkOnUpload &&
-        effectiveChannel.watermark.enabled &&
-        mediaData.startsWith("data:")
-      ) {
-        const wmRes = await applyWatermarkToImageDataUrl(
-          mediaData,
-          effectiveChannel,
-          randomWatermarkSeed
+        const createdDrafts = await Promise.all(
+          validTargets.map((item) =>
+            createWorkspacePost({
+              workspaceId,
+              ownerId,
+              channelId: item.channel.id,
+              channelName: item.channel.name,
+              chatId: item.channel.chatId,
+              rawText: storeRawText,
+              formattedText:
+                item.cleanOut ||
+                (effectiveMediaType === "video" ? "[ویدیوی ارسالی]" : "[تصویر ارسالی]"),
+              status: "DRAFT",
+              telegramMessageId: 0,
+              errorMessage: "",
+            })
+          )
         );
-        outboundMediaData = wmRes.dataUrl;
-        watermarkAppliedOnClient = wmRes.applied;
-      }
-
-      const res = await authedFetch("/api/telegram/publish", {
-        method: "POST",
-        body: JSON.stringify({
-          chatId: effectiveChannel.chatId,
-          text: cleanOut,
-          parseMode: telegramFormatted.parseMode,
-          disableNotification: silentMode,
-          disableWebPagePreview: disablePreview,
-          channelId: effectiveChannel.id,
-          rawText: cleanRaw,
-          mediaType: hasAttachedMedia ? effectiveMediaType : undefined,
-          mediaData: hasAttachedMedia ? outboundMediaData : undefined,
-          mediaPosition,
-          applyWatermark:
-            hasAttachedMedia && burnWatermarkOnUpload && effectiveChannel.watermark.enabled,
-          watermarkApplied: watermarkAppliedOnClient,
-          watermarkSeed: randomWatermarkSeed,
-          watermark: effectiveChannel.watermark,
-        }),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        messageId?: number;
-        error?: string;
-        relays?: Array<{ messenger: string; ok: boolean; detail: string }>;
-      };
-
-      const created = await createWorkspacePost({
-        workspaceId,
-        ownerId,
-        channelId: effectiveChannel.id,
-        channelName: effectiveChannel.name,
-        chatId: effectiveChannel.chatId,
-        rawText: storeRawText,
-        formattedText: storeFormattedText,
-        status: res.ok && data.ok ? "PUBLISHED" : "FAILED",
-        telegramMessageId: res.ok && data.ok ? data.messageId || 0 : 0,
-        errorMessage: res.ok && data.ok ? "" : (data.error || "خطا در ارسال به تلگرام").slice(0, 300),
-      });
-      onPostsChange([created, ...posts]);
-
-      if (res.ok && data.ok) {
-        const relaySummary =
-          data.relays && data.relays.length > 0
-            ? ` · پیام‌رسان‌های داخلی: ${data.relays.map((r) => `${r.messenger} (${r.detail})`).join("، ")}`
-            : "";
+        onPostsChange([...createdDrafts, ...posts]);
         setRawText("");
         clearAttachedMedia();
         setFeedback({
           ok: true,
-          text: `پیام با موفقیت در ${effectiveChannel.name} منتشر شد (شماره پیام ${data.messageId}).${relaySummary}`,
+          text:
+            createdDrafts.length > 1
+              ? `${createdDrafts.length} پیش‌نویس برای کانال‌های انتخاب‌شده ذخیره شد.`
+              : "پیش‌نویس در فضای کاری شما ذخیره شد.",
+        });
+        return;
+      }
+
+      if (sendMode !== "immediate") {
+        if (sendMode === "once") {
+          const parsed = scheduledRunAt ? Date.parse(scheduledRunAt) : NaN;
+          if (!Number.isFinite(parsed) || parsed <= Date.now()) {
+            setFeedback({ ok: false, text: "تاریخ و ساعت انتخاب‌شده باید در آینده باشد." });
+            return;
+          }
+        }
+        const maxRunsParsed = Number(maxRuns);
+        const res = await authedFetch("/api/scheduler/jobs", {
+          method: "POST",
+          body: JSON.stringify({
+            workspaceId,
+            channelIds: validTargets.map((t) => t.channel.id),
+            rawText: cleanRaw,
+            mediaType: hasAttachedMedia ? effectiveMediaType : undefined,
+            mediaUrl: hasAttachedMedia ? effectiveMediaUrl : undefined,
+            boldFirstLine,
+            kind: sendMode,
+            delayMinutes: sendMode === "delay" ? delayMinutes : undefined,
+            runAt: sendMode === "once" && scheduledRunAt ? new Date(scheduledRunAt).toISOString() : undefined,
+            repeatIntervalMinutes: sendMode === "recurring" ? repeatIntervalMinutes : undefined,
+            maxRuns:
+              sendMode === "recurring" && Number.isFinite(maxRunsParsed) && maxRunsParsed > 0
+                ? maxRunsParsed
+                : null,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          job?: ScheduledPublishJobSummary;
+        };
+        if (!res.ok || !data.ok || !data.job) {
+          setFeedback({ ok: false, text: data.error || "ثبت پیام در صف زمان‌بندی ناموفق بود." });
+          return;
+        }
+        setScheduledJobs((prev) => [data.job!, ...prev]);
+        setRawText("");
+        clearAttachedMedia();
+        setSendMode("immediate");
+        setFeedback({
+          ok: true,
+          text:
+            sendMode === "recurring"
+              ? `ارسال دوره‌ای برای ${data.job.channelNames.join("، ")} هر ${repeatIntervalMinutes} دقیقه ثبت شد.`
+              : `پیام در صف زمان‌بندی ثبت شد (${new Date(data.job.nextRunAt).toLocaleString("fa-IR")}).`,
+        });
+        return;
+      }
+
+      if (validTargets.length === 1) {
+        const single = validTargets[0];
+        let outboundMediaData = effectiveMediaUrl;
+        let watermarkAppliedOnClient = false;
+        if (
+          hasAttachedMedia &&
+          effectiveMediaType === "photo" &&
+          burnWatermarkOnUpload &&
+          single.channel.watermark.enabled &&
+          mediaData.startsWith("data:")
+        ) {
+          const wmRes = await applyWatermarkToImageDataUrl(
+            mediaData,
+            single.channel,
+            randomWatermarkSeed
+          );
+          outboundMediaData = wmRes.dataUrl;
+          watermarkAppliedOnClient = wmRes.applied;
+        }
+
+        const res = await authedFetch("/api/telegram/publish", {
+          method: "POST",
+          body: JSON.stringify({
+            chatId: single.channel.chatId,
+            text: single.cleanOut,
+            parseMode: single.fmt.parseMode,
+            disableNotification: single.silent,
+            disableWebPagePreview: single.noPreview,
+            boldFirstLine: single.boldFirst,
+            channelId: single.channel.id,
+            rawText: cleanRaw,
+            mediaType: hasAttachedMedia ? effectiveMediaType : undefined,
+            mediaData: hasAttachedMedia ? outboundMediaData : undefined,
+            mediaPosition: single.mediaPos,
+            applyWatermark:
+              hasAttachedMedia && burnWatermarkOnUpload && single.channel.watermark.enabled,
+            watermarkApplied: watermarkAppliedOnClient,
+            watermarkSeed: randomWatermarkSeed,
+            watermark: single.channel.watermark,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          messageId?: number;
+          error?: string;
+          relays?: Array<{ messenger: string; ok: boolean; detail: string }>;
+        };
+
+        const storeFormatted =
+          single.cleanOut ||
+          (effectiveMediaType === "video" ? "[ویدیوی ارسالی]" : "[تصویر ارسالی]");
+        const created = await createWorkspacePost({
+          workspaceId,
+          ownerId,
+          channelId: single.channel.id,
+          channelName: single.channel.name,
+          chatId: single.channel.chatId,
+          rawText: storeRawText,
+          formattedText: storeFormatted,
+          status: res.ok && data.ok ? "PUBLISHED" : "FAILED",
+          telegramMessageId: res.ok && data.ok ? data.messageId || 0 : 0,
+          errorMessage: res.ok && data.ok ? "" : (data.error || "خطا در ارسال به تلگرام").slice(0, 300),
+        });
+        onPostsChange([created, ...posts]);
+
+        if (res.ok && data.ok) {
+          const relaySummary =
+            data.relays && data.relays.length > 0
+              ? ` · پیام‌رسان‌های داخلی: ${data.relays.map((r) => `${r.messenger} (${r.detail})`).join("، ")}`
+              : "";
+          setRawText("");
+          clearAttachedMedia();
+          setFeedback({
+            ok: true,
+            text: `پیام با موفقیت در ${single.channel.name} منتشر شد.${relaySummary}`,
+          });
+        } else {
+          setFeedback({ ok: false, text: data.error || "انتشار پیام در تلگرام ناموفق بود." });
+        }
+        return;
+      }
+
+      // Batch publish to multiple selected channels (media uploaded once, per-channel watermark & cleanup applied on server)
+      const res = await authedFetch("/api/telegram/publish-batch", {
+        method: "POST",
+        body: JSON.stringify({
+          mediaType: hasAttachedMedia ? effectiveMediaType : undefined,
+          mediaData: hasAttachedMedia ? effectiveMediaUrl : undefined,
+          applyWatermark: hasAttachedMedia && burnWatermarkOnUpload,
+          watermarkSeed: randomWatermarkSeed,
+          targets: validTargets.map((item) => ({
+            channelId: item.channel.id,
+            chatId: item.channel.chatId,
+            text: item.cleanOut,
+            rawText: cleanRaw,
+            parseMode: item.fmt.parseMode,
+            mediaPosition: item.mediaPos,
+            boldFirstLine: item.boldFirst,
+            disableNotification: item.silent,
+            disableWebPagePreview: item.noPreview,
+            watermark: item.channel.watermark,
+          })),
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        results?: Array<{
+          channelId: string;
+          chatId: string;
+          ok: boolean;
+          messageId: number;
+          chatLabel: string;
+          error: string;
+        }>;
+      };
+
+      const batchResults = data.results ?? [];
+      if (batchResults.length === 0) {
+        setFeedback({ ok: false, text: data.error || "انتشار گروهی ناموفق بود." });
+        return;
+      }
+
+      const createdRecords = await Promise.all(
+        batchResults.map((r, idx) => {
+          const target = validTargets[idx];
+          const formattedFallback =
+            target?.cleanOut ||
+            (effectiveMediaType === "video" ? "[ویدیوی ارسالی]" : "[تصویر ارسالی]");
+          return createWorkspacePost({
+            workspaceId,
+            ownerId,
+            channelId: target?.channel.id || r.channelId,
+            channelName: target?.channel.name || r.chatLabel || r.chatId,
+            chatId: r.chatId,
+            rawText: storeRawText,
+            formattedText: formattedFallback,
+            status: r.ok ? "PUBLISHED" : "FAILED",
+            telegramMessageId: r.ok ? r.messageId : 0,
+            errorMessage: r.ok ? "" : (r.error || "خطا در ارسال به تلگرام").slice(0, 300),
+          });
+        })
+      );
+      onPostsChange([...createdRecords, ...posts]);
+
+      const succeeded = batchResults.filter((r) => r.ok);
+      const failed = batchResults.filter((r) => !r.ok);
+      if (succeeded.length > 0) {
+        setRawText("");
+        clearAttachedMedia();
+      }
+      if (failed.length === 0) {
+        setFeedback({
+          ok: true,
+          text: `پیام هم‌زمان در ${succeeded.length} کانال منتشر شد: ${succeeded
+            .map((r, i) => validTargets[i]?.channel.name || r.chatLabel)
+            .join("، ")}`,
+        });
+      } else if (succeeded.length > 0) {
+        setFeedback({
+          ok: true,
+          text: `در ${succeeded.length} از ${batchResults.length} کانال منتشر شد. خطا در: ${failed
+            .map((r) => `${r.chatLabel} (${r.error})`)
+            .join("، ")}`,
         });
       } else {
-        setFeedback({ ok: false, text: data.error || "انتشار پیام در تلگرام ناموفق بود." });
+        setFeedback({
+          ok: false,
+          text: `ارسال به کانال‌ها ناموفق بود: ${failed.map((r) => `${r.chatLabel} (${r.error})`).join("، ")}`,
+        });
       }
     } finally {
       setBusy(false);
@@ -614,24 +901,115 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
       {/* Composer + Live Formatted Output */}
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
         <section className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-7">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1 className="text-lg font-bold text-slate-900">انتشار مستقیم پیام</h1>
-              <p className="mt-0.5 text-xs text-slate-500">
-                قواعد پاکسازی و امضای اختصاصی کانال انتخاب‌شده به‌طور خودکار اعمال می‌شوند.
-              </p>
+          <div className="mb-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-lg font-bold text-slate-900">انتشار مستقیم پیام</h1>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {targetChannels.length > 1
+                    ? `انتشار هم‌زمان در ${targetChannels.length} کانال انتخاب‌شده با اعمال قواعد و واترمارک اختصاصی هر کانال · پیش‌نمایش: ${activeChannel.name}`
+                    : `قواعد پاکسازی و امضای اختصاصی «${activeChannel.name}» به‌طور خودکار اعمال می‌شوند.`}
+                </p>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-600">
+                <span>پیش‌نمایش:</span>
+                <select
+                  value={activeChannel.id}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    onSelectChannel(nextId);
+                    if (!selectedChannelIds.includes(nextId)) {
+                      setSelectedChannelIds((prev) => [...prev, nextId]);
+                    }
+                  }}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-sky-600 focus:outline-none"
+                >
+                  {channels.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.name} ({ch.chatId})
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
-            <select
-              value={activeChannel.id}
-              onChange={(e) => onSelectChannel(e.target.value)}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900 focus:border-sky-600 focus:outline-none"
-            >
-              {channels.map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  {ch.name} ({ch.chatId})
-                </option>
-              ))}
-            </select>
+
+            {/* Topic Group Presets & Multi-Channel Selector */}
+            {channels.length > 1 && (
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    انتخاب کانال‌ها یا گروه موضوعی مقصد ({targetChannels.length} از {channels.length})
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={selectDefaultChannelsPreset}
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-sky-500 hover:text-sky-800"
+                    >
+                      پیش‌فرض‌ها
+                    </button>
+                    {topicGroups.map((grp) => {
+                      const isGroupSelected =
+                        grp.channelIds.length === selectedChannelIds.length &&
+                        grp.channelIds.every((id) => selectedChannelIds.includes(id));
+                      return (
+                        <button
+                          key={grp.name}
+                          type="button"
+                          onClick={() => selectChannelGroupPreset(grp.name)}
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            isGroupSelected
+                              ? "border-sky-600 bg-sky-50 text-sky-800"
+                              : "border-slate-200 bg-white text-slate-700 hover:border-sky-500"
+                          }`}
+                        >
+                          گروه {grp.name} ({grp.count})
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={selectAllChannelsPreset}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                        selectedChannelIds.length === channels.length
+                          ? "border-slate-900 bg-slate-900 text-white"
+                          : "border-slate-200 bg-white text-slate-700 hover:border-slate-400"
+                      }`}
+                    >
+                      همه ({channels.length})
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {channels.map((ch) => {
+                    const checked = selectedChannelIds.includes(ch.id);
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => toggleChannelSelection(ch.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          checked
+                            ? "border-sky-600 bg-white text-slate-900"
+                            : "border-slate-200 bg-slate-100/70 text-slate-500 hover:bg-white hover:text-slate-800"
+                        }`}
+                      >
+                        <span className={checked ? "text-sky-600" : "text-slate-400"}>
+                          {checked ? "✓" : "+"}
+                        </span>
+                        <span>{ch.name}</span>
+                        {ch.topicGroups && ch.topicGroups.length > 0 && (
+                          <span className="text-[11px] font-normal text-slate-400">
+                            · {ch.topicGroups[0]}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <textarea
@@ -738,7 +1116,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                     <button
                       key={pos}
                       type="button"
-                      onClick={() => setMediaPosition(pos)}
+                      onClick={() => setOverrideMediaPosition(pos)}
                       className={`rounded-md py-1.5 text-xs font-semibold transition-colors ${
                         mediaPosition === pos
                           ? "bg-white text-slate-900 shadow-xs"
@@ -760,7 +1138,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                     <button
                       key={pos}
                       type="button"
-                      onClick={() => setSignaturePosition(pos)}
+                      onClick={() => setOverrideSignaturePosition(pos)}
                       className={`rounded-md py-1.5 text-xs font-semibold transition-colors ${
                         signaturePosition === pos
                           ? "bg-white text-slate-900 shadow-xs"
@@ -777,11 +1155,20 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-4">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={boldFirstLine}
+                  onChange={(e) => setOverrideBoldFirstLine(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 accent-sky-600"
+                />
+                <span>بولد کردن خودکار خط اول (تیتر)</span>
+              </label>
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600">
                 <input
                   type="checkbox"
                   checked={disablePreview}
-                  onChange={(e) => setDisablePreview(e.target.checked)}
+                  onChange={(e) => setOverrideNoPreview(e.target.checked)}
                   className="h-4 w-4 rounded border-slate-300 accent-sky-600"
                 />
                 <span>بدون پیش‌نمایش لینک</span>
@@ -790,7 +1177,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                 <input
                   type="checkbox"
                   checked={silentMode}
-                  onChange={(e) => setSilentMode(e.target.checked)}
+                  onChange={(e) => setOverrideSilentMode(e.target.checked)}
                   className="h-4 w-4 rounded border-slate-300 accent-sky-600"
                 />
                 <span>ارسال بی‌صدا</span>
@@ -801,6 +1188,116 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
             </span>
           </div>
 
+          {/* Timing / Delay / Recurring Mode */}
+          <div className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                <Clock className="h-3.5 w-3.5 text-sky-600" />
+                <span>زمان‌بندی، تاخیر یا ارسال تکرارشونده</span>
+              </span>
+              <div className="inline-flex flex-wrap rounded-lg bg-slate-200/75 p-0.5 text-[11px] font-semibold">
+                {(
+                  [
+                    { id: "immediate", label: "فوری" },
+                    { id: "delay", label: "با تاخیر" },
+                    { id: "once", label: "زمان مشخص" },
+                    { id: "recurring", label: "تکرارشونده" },
+                  ] as Array<{ id: "immediate" | ScheduleKind; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSendMode(opt.id)}
+                    className={`rounded-md px-2.5 py-1 transition-colors ${
+                      sendMode === opt.id
+                        ? "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {sendMode === "delay" && (
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <label className="flex items-center gap-2 font-semibold text-slate-700">
+                  <span>تاخیر قبل از انتشار (دقیقه):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={43200}
+                    value={delayMinutes}
+                    onChange={(e) => setDelayMinutes(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-24 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                  />
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[5, 15, 30, 60, 180].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setDelayMinutes(m)}
+                      className={`rounded-md border px-2 py-1 text-[11px] font-semibold ${
+                        delayMinutes === m
+                          ? "border-sky-600 bg-sky-50 text-sky-800"
+                          : "border-slate-200 bg-white text-slate-600"
+                      }`}
+                    >
+                      {m} دقیقه
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {sendMode === "once" && (
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <label className="flex flex-wrap items-center gap-2 font-semibold text-slate-700">
+                  <span>تاریخ و ساعت دقیق انتشار:</span>
+                  <input
+                    type="datetime-local"
+                    dir="ltr"
+                    value={scheduledRunAt}
+                    onChange={(e) => setScheduledRunAt(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs"
+                  />
+                </label>
+              </div>
+            )}
+
+            {sendMode === "recurring" && (
+              <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+                <label className="block font-semibold text-slate-700">
+                  <span>فاصله بین هر تکرار (دقیقه)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={43200}
+                    value={repeatIntervalMinutes}
+                    onChange={(e) =>
+                      setRepeatIntervalMinutes(Math.max(1, Number(e.target.value) || 1))
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                  />
+                </label>
+                <label className="block font-semibold text-slate-700">
+                  <span>سقف دفعات تکرار (خالی = نامحدود)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={maxRuns}
+                    onChange={(e) => setMaxRuns(e.target.value)}
+                    placeholder="مثلاً 10"
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
           <div className="mt-5 flex flex-wrap items-center gap-3">
             <button
               type="button"
@@ -808,8 +1305,20 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
               onClick={() => void handlePublish(false)}
               className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:bg-slate-300"
             >
-              <Send className="h-4 w-4" />
-              <span>{busy ? "در حال ارسال..." : "انتشار واقعی در تلگرام"}</span>
+              {sendMode === "immediate" ? <Send className="h-4 w-4" /> : <Clock className="h-4 w-4" />}
+              <span>
+                {busy
+                  ? "در حال ثبت..."
+                  : sendMode === "delay"
+                    ? `ارسال با ${delayMinutes} دقیقه تاخیر`
+                    : sendMode === "once"
+                      ? "ثبت انتشار زمان‌دار"
+                      : sendMode === "recurring"
+                        ? `ثبت ارسال تکرارشونده (هر ${repeatIntervalMinutes} دقیقه)`
+                        : targetChannels.length > 1
+                          ? `انتشار هم‌زمان در ${targetChannels.length} کانال`
+                          : "انتشار واقعی در تلگرام"}
+              </span>
             </button>
             <button
               type="button"
@@ -851,6 +1360,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
             customMediaUrl={hasAttachedMedia ? effectiveMediaUrl : null}
             customMediaType={hasAttachedMedia ? effectiveMediaType : null}
             mediaPositionOverride={mediaPosition}
+            boldFirstLineOverride={boldFirstLine}
           />
           {formatted?.messengerNote && (
             <p className="px-1 text-xs leading-6 text-slate-500">
@@ -859,6 +1369,146 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
           )}
         </aside>
       </div>
+
+      {/* Delayed, Scheduled & Recurring Queue */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">صف زمان‌بندی و ارسال‌های تکرارشونده</h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              پست‌های تاخیری، زمان‌دار و دوره‌ای روی سرور ذخیره می‌شوند و سر ساعت مشخص به تلگرام، پیام‌رسان‌های داخلی و شبکه‌های اجتماعی منتشر می‌شوند.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={jobsLoading}
+            onClick={() => void loadScheduledJobs()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${jobsLoading ? "animate-spin" : ""}`} />
+            <span>بروزرسانی صف</span>
+          </button>
+        </div>
+
+        {scheduledJobs.length === 0 ? (
+          <p className="py-4 text-center text-xs text-slate-500">
+            هیچ پیام زمان‌بندی‌شده یا تکرارشونده‌ای در صف نیست.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[680px] text-right text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 font-semibold text-slate-500">
+                  <th className="py-2">مقصدها</th>
+                  <th className="py-2 pr-3">خلاصه پیام</th>
+                  <th className="py-2 pr-3">نوع / اجرا</th>
+                  <th className="py-2 pr-3">اجرای بعدی</th>
+                  <th className="py-2 pr-3">وضعیت</th>
+                  <th className="w-32 py-2 pr-3 text-left">مدیریت</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {scheduledJobs.map((job) => (
+                  <tr key={job.id} className="hover:bg-slate-50/60">
+                    <td className="py-3 font-semibold text-slate-900">
+                      {job.channelNames.join("، ")}
+                    </td>
+                    <td className="max-w-xs py-3 pr-3">
+                      <p className="truncate text-slate-700">
+                        {job.rawText || (job.mediaType === "video" ? "[ویدیو]" : "[تصویر]")}
+                      </p>
+                    </td>
+                    <td className="py-3 pr-3 text-slate-600">
+                      {job.kind === "recurring"
+                        ? `تکرار هر ${job.repeatIntervalMinutes} دقیقه`
+                        : job.kind === "delay"
+                          ? `با تاخیر ${job.delayMinutes} دقیقه`
+                          : "زمان مشخص"}
+                      <div className="font-mono text-[11px] tabular-nums text-slate-400">
+                        اجرا: {job.runCount}
+                        {job.maxRuns ? ` / ${job.maxRuns}` : ""}
+                      </div>
+                    </td>
+                    <td className="py-3 pr-3 tabular-nums text-slate-700">
+                      {new Date(job.nextRunAt).toLocaleString("fa-IR", {
+                        month: "short",
+                        day: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </td>
+                    <td className="py-3 pr-3">
+                      <span
+                        className={`font-semibold ${
+                          job.paused ? "text-slate-500" : "text-emerald-700"
+                        }`}
+                      >
+                        {job.paused ? `متوقف (${job.lastStatus || "تکمیل"})` : "فعال در صف"}
+                      </span>
+                    </td>
+                    <td className="py-3 pr-3 text-left">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          title="اجرای فوری"
+                          onClick={async () => {
+                            const res = await authedFetch(`/api/scheduler/jobs/${job.id}/run`, {
+                              method: "POST",
+                            });
+                            const data = (await res.json()) as { job?: ScheduledPublishJobSummary };
+                            if (res.ok && data.job) {
+                              setScheduledJobs((prev) =>
+                                prev.map((j) => (j.id === job.id ? data.job! : j))
+                              );
+                            }
+                          }}
+                          className="rounded p-1.5 text-sky-700 hover:bg-sky-50"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title={job.paused ? "ادامه" : "توقف"}
+                          onClick={async () => {
+                            const res = await authedFetch(`/api/scheduler/jobs/${job.id}`, {
+                              method: "PATCH",
+                              body: JSON.stringify({ paused: !job.paused }),
+                            });
+                            const data = (await res.json()) as { job?: ScheduledPublishJobSummary };
+                            if (res.ok && data.job) {
+                              setScheduledJobs((prev) =>
+                                prev.map((j) => (j.id === job.id ? data.job! : j))
+                              );
+                            }
+                          }}
+                          className="rounded p-1.5 text-slate-600 hover:bg-slate-100"
+                        >
+                          {job.paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          title="حذف از صف"
+                          onClick={async () => {
+                            const res = await authedFetch(`/api/scheduler/jobs/${job.id}`, {
+                              method: "DELETE",
+                            });
+                            if (res.ok) {
+                              setScheduledJobs((prev) => prev.filter((j) => j.id !== job.id));
+                            }
+                          }}
+                          className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       {/* Real Published Posts History */}
       <section className="rounded-xl border border-slate-200 bg-white p-6">

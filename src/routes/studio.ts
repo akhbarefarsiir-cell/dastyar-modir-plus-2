@@ -12,9 +12,13 @@ import {
   isValidTelegramChatId,
   isValidWatermarkImageUrl,
   safeExternalUrl,
+  SOCIAL_PLATFORMS,
   type DomesticMessengerKey,
+  type ExtendedMessengerKey,
   type MediaPosition,
   type MessengerKey,
+  type ScheduleKind,
+  type SocialPlatformKey,
   type StudioConfig,
   type WatermarkConfig,
   type WatermarkPosition,
@@ -26,27 +30,41 @@ import {
 } from "../mediaWatermark.js";
 import {
   callTelegramApi,
+  createScheduledJob,
+  deleteScheduledJob,
   dispatchDomesticRelays,
+  dispatchSocialRelays,
+  getForumTopicBindings,
   getPollingStatus,
   getRelayCredentialsSummary,
   getRelayTokenConfigured,
   getRuntimeConfig,
   getRuntimeEvents,
   getRuntimeReportSummary,
+  getScheduledJobById,
+  getSocialCredentialsSummary,
+  getSocialTokenConfigured,
   getWebhookSecretInfo,
   getWebhookUrlInfo,
   isAuthProtectedPreviewUrl,
+  listScheduledJobs,
+  notifyReportsTopics,
   recordRuntimePublication,
   resetRuntimeConfig,
   resolveWebhookEndpointUrl,
   resolveWebhookSecret,
+  runScheduledJobNow,
   sendTelegramMediaPost,
   setRelayCredentials,
   setRuntimeConfig,
+  setSocialCredentials,
+  setupGroupForumTopics,
   startTelegramPolling,
   stopTelegramPolling,
   syncTelegramBotCommands,
   testDomesticRelayConnection,
+  testSocialConnection,
+  toggleScheduledJob,
   type MediaBufferAttachment,
   type OutboundInlineButton,
   type ReportRangeKey,
@@ -71,14 +89,22 @@ function checkSendRateLimit(key: string): boolean {
   return true;
 }
 
-const VALID_MESSENGERS = new Set<MessengerKey>([
+const VALID_EXTENDED_MESSENGERS = new Set<ExtendedMessengerKey>([
   "telegram",
   "rubika",
   "bale",
   "eitaa",
   "soroush",
   "igap",
+  "instagram",
+  "youtube",
+  "aparat",
+  "tiktok",
+  "twitter",
+  "virasty",
 ]);
+
+const VALID_SCHEDULE_KINDS = new Set<ScheduleKind>(["delay", "once", "recurring"]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -150,6 +176,21 @@ function isValidDomesticMessenger(value: unknown): value is DomesticMessengerKey
   return typeof value === "string" && (DOMESTIC_MESSENGERS as string[]).includes(value);
 }
 
+function isValidSocialPlatform(value: unknown): value is SocialPlatformKey {
+  return typeof value === "string" && (SOCIAL_PLATFORMS as string[]).includes(value);
+}
+
+function buildSocialConfiguredMap(): Record<SocialPlatformKey, boolean> {
+  return {
+    instagram: getSocialTokenConfigured("instagram"),
+    youtube: getSocialTokenConfigured("youtube"),
+    aparat: getSocialTokenConfigured("aparat"),
+    tiktok: getSocialTokenConfigured("tiktok"),
+    twitter: getSocialTokenConfigured("twitter"),
+    virasty: getSocialTokenConfigured("virasty"),
+  };
+}
+
 // Public read-only status (never leaks tokens or secrets)
 studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
   let apiHost = "api.telegram.org";
@@ -181,6 +222,7 @@ studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
       soroush: getRelayTokenConfigured("soroush"),
       igap: getRelayTokenConfigured("igap"),
     },
+    socialConfigured: buildSocialConfiguredMap(),
   });
 });
 
@@ -244,6 +286,63 @@ studioRouter.post("/relays/test", requireFirebaseAuth, async (req: FirebaseAuthR
   }
 
   const outcome = await testDomesticRelayConnection({ key, target });
+  res.status(outcome.ok ? 200 : 400).json({ ok: outcome.ok, outcome });
+});
+
+// Masked server-side social & video platform credentials (admin only; never leaks raw tokens)
+studioRouter.get("/social/credentials", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {
+  res.json({ ok: true, credentials: getSocialCredentialsSummary() });
+});
+
+studioRouter.post("/social/credentials", requireFirebaseAdmin, (req: FirebaseAuthRequest, res: Response) => {
+  const key = req.body?.key;
+  if (!isValidSocialPlatform(key)) {
+    res.status(422).json({ ok: false, error: "پلتفرم انتخاب‌شده معتبر نیست." });
+    return;
+  }
+
+  const clearToken = req.body?.clearToken === true;
+  const token = typeof req.body?.token === "string" ? req.body.token.trim() : undefined;
+  const relayUrlRaw = typeof req.body?.relayUrl === "string" ? req.body.relayUrl.trim() : undefined;
+
+  if (token && token.length > 500) {
+    res.status(422).json({ ok: false, error: "طول توکن بیش از حد مجاز است." });
+    return;
+  }
+  if (relayUrlRaw && safeExternalUrl(relayUrlRaw) === null) {
+    res.status(422).json({
+      ok: false,
+      error: "نشانی سرویس انتقال (Worker URL) باید یک آدرس معتبر https:// یا http:// باشد.",
+    });
+    return;
+  }
+
+  const credential = setSocialCredentials(key, {
+    token,
+    clearToken,
+    relayUrl: relayUrlRaw,
+  });
+
+  res.json({
+    ok: true,
+    credential,
+    socialConfigured: buildSocialConfiguredMap(),
+  });
+});
+
+studioRouter.post("/social/test", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
+  const key = req.body?.key;
+  const target = typeof req.body?.target === "string" ? req.body.target.trim() : "";
+  if (!isValidSocialPlatform(key)) {
+    res.status(422).json({ ok: false, error: "پلتفرم انتخاب‌شده معتبر نیست." });
+    return;
+  }
+  if (!target || target.length > 160) {
+    res.status(422).json({ ok: false, error: "شناسه مقصد در پلتفرم را وارد کنید." });
+    return;
+  }
+
+  const outcome = await testSocialConnection({ key, target });
   res.status(outcome.ok ? 200 : 400).json({ ok: outcome.ok, outcome });
 });
 
@@ -416,6 +515,26 @@ studioRouter.post("/telegram/verify-chat", requireFirebaseAuth, async (req: Fire
   });
 });
 
+// Automated Telegram Group Forum Topics builder (category topics + direct channel topics + reports topic)
+studioRouter.post("/telegram/forum/setup-topics", requireFirebaseAdmin, async (req: FirebaseAuthRequest, res: Response) => {
+  const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
+  if (!isValidTelegramChatId(chatId)) {
+    res.status(422).json({
+      ok: false,
+      error: "شناسه گروه تلگرام نامعتبر است. مثال: -1001234567890 یا @group_username",
+    });
+    return;
+  }
+
+  const onlyMissing = req.body?.onlyMissing !== false;
+  const outcome = await setupGroupForumTopics({ targetChatId: chatId, onlyMissing });
+  if (!outcome.ok) {
+    res.status(outcome.needsForumEnable || outcome.needsManageTopicsPermission ? 409 : 422).json(outcome);
+    return;
+  }
+  res.json(outcome);
+});
+
 // Publish a real message (and optional inline keyboard / domestic relays) to Telegram
 studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
   const uid = req.firebaseUser!.uid;
@@ -481,9 +600,15 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
     Boolean(watermarkCfg?.enabled);
   const hasEnabledRelays = Boolean(
     matchedChannel &&
-      DOMESTIC_MESSENGERS.some(
+      (DOMESTIC_MESSENGERS.some(
         (key) => runtime.modules[key] && matchedChannel.relays[key]?.enabled && matchedChannel.relays[key].target.trim()
-      )
+      ) ||
+        SOCIAL_PLATFORMS.some(
+          (key) =>
+            runtime.socialModules?.[key] !== false &&
+            matchedChannel.socialRelays?.[key]?.enabled &&
+            matchedChannel.socialRelays[key].target.trim()
+        ))
   );
 
   let outboundMediaBuffer: MediaBufferAttachment | undefined;
@@ -550,6 +675,7 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
     .slice(0, 140);
 
   if (!result.ok || !result.result) {
+    const errMsg = result.description || "ارسال پیام به تلگرام ناموفق بود.";
     recordRuntimePublication({
       source: "web",
       channelId: typeof req.body?.channelId === "string" ? req.body.channelId : chatId,
@@ -558,12 +684,17 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
       status: "FAILED",
       messageId: 0,
       preview: previewSummary,
-      errorMessage: result.description || "ارسال پیام به تلگرام ناموفق بود.",
+      errorMessage: errMsg,
       relays: [],
+    });
+    void notifyReportsTopics({
+      category: "publish",
+      title: "خطا در انتشار مستقیم از پنل وب",
+      detail: `${matchedChannel?.name || chatId} (${chatId}): ${errMsg}`,
     });
     res.status(502).json({
       ok: false,
-      error: result.description || "ارسال پیام به تلگرام ناموفق بود.",
+      error: errMsg,
     });
     return;
   }
@@ -571,15 +702,39 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
   let relayResults: RuntimeRelayOutcome[] = [];
   const rawForRelay =
     typeof req.body?.rawText === "string" ? req.body.rawText.trim() : text;
+  const boldFirstLineOverride =
+    typeof req.body?.boldFirstLine === "boolean" ? req.body.boldFirstLine : undefined;
+  const externalMediaUrl = hasMedia ? safeExternalUrl(mediaData) ?? undefined : undefined;
   if (matchedChannel && (rawForRelay || hasMedia)) {
-    relayResults = await dispatchDomesticRelays({
-      rawText: rawForRelay.slice(0, 4096),
-      hasMedia,
-      channel: matchedChannel,
-      defaultSignature: runtime.defaultChannelSignature,
-      mediaKind: mediaType,
-      mediaBuffer: outboundMediaBuffer,
-    });
+    const [domesticOutcomes, socialOutcomes] = await Promise.all([
+      dispatchDomesticRelays({
+        rawText: rawForRelay.slice(0, 4096),
+        hasMedia,
+        channel: matchedChannel,
+        defaultSignature: runtime.defaultChannelSignature,
+        mediaKind: mediaType,
+        mediaBuffer: outboundMediaBuffer,
+      }),
+      dispatchSocialRelays({
+        rawText: rawForRelay.slice(0, 4096),
+        hasMedia,
+        channel: matchedChannel,
+        defaultSignature: runtime.defaultChannelSignature,
+        mediaKind: mediaType,
+        mediaBuffer: outboundMediaBuffer,
+        mediaUrl: externalMediaUrl,
+        boldFirstLine: boldFirstLineOverride,
+      }),
+    ]);
+    relayResults = [...domesticOutcomes, ...socialOutcomes];
+    const failedRelays = relayResults.filter((r) => !r.ok);
+    if (failedRelays.length > 0) {
+      void notifyReportsTopics({
+        category: "relay",
+        title: "خطای انتشار در پلتفرم‌های جانبی",
+        detail: `${matchedChannel.name}: ${failedRelays.map((r) => `${r.messenger}: ${r.detail}`).join(" | ")}`,
+      });
+    }
   }
 
   const chatLabel = result.result.chat?.title || result.result.chat?.username || matchedChannel?.name || chatId;
@@ -602,6 +757,303 @@ studioRouter.post("/telegram/publish", requireFirebaseAuth, async (req: Firebase
     sentAt: new Date().toISOString(),
     relays: relayResults,
   });
+});
+
+// Publish a single post/media batch to multiple Telegram channels (and their domestic relays) in one request
+studioRouter.post("/telegram/publish-batch", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
+  const uid = req.firebaseUser!.uid;
+  if (!checkSendRateLimit(uid)) {
+    res.status(429).json({
+      ok: false,
+      error: "تعداد ارسال‌ها در دقیقه به سقف مجاز رسید. کمی صبر کنید.",
+    });
+    return;
+  }
+
+  const rawTargets = req.body?.targets;
+  if (!Array.isArray(rawTargets) || rawTargets.length === 0 || rawTargets.length > 25) {
+    res.status(422).json({
+      ok: false,
+      error: "حداقل ۱ و حداکثر ۲۵ کانال مقصد برای ارسال هم‌زمان مجاز است.",
+    });
+    return;
+  }
+
+  const rawMediaType = req.body?.mediaType;
+  const mediaType =
+    rawMediaType === "photo" || rawMediaType === "video" ? rawMediaType : undefined;
+  const mediaData = typeof req.body?.mediaData === "string" ? req.body.mediaData.trim() : "";
+  const hasMedia = Boolean(mediaType && mediaData);
+
+  if (hasMedia) {
+    const validDataUrl = /^data:(image\/(png|jpeg|jpg|webp|gif)|video\/(mp4|quicktime));base64,[A-Za-z0-9+/=]+$/i.test(
+      mediaData
+    );
+    const validHttpsUrl = safeExternalUrl(mediaData) !== null;
+    if (!validDataUrl && !validHttpsUrl) {
+      res.status(422).json({
+        ok: false,
+        error: "فرمت فایل یا نشانی رسانه معتبر نیست (فرمت‌های مجاز: JPG, PNG, WebP, GIF, MP4).",
+      });
+      return;
+    }
+  }
+
+  interface NormalizedTarget {
+    channelId: string;
+    chatId: string;
+    text: string;
+    rawText: string;
+    parseMode: "HTML" | "plain";
+    mediaPosition: MediaPosition;
+    boldFirstLine?: boolean;
+    disableNotification: boolean;
+    disableWebPagePreview: boolean;
+    watermark?: WatermarkConfig;
+  }
+
+  const targets: NormalizedTarget[] = [];
+  for (const item of rawTargets) {
+    if (!isPlainObject(item)) {
+      res.status(422).json({ ok: false, error: "ساختار یکی از کانال‌های مقصد معتبر نیست." });
+      return;
+    }
+    const chatId = typeof item.chatId === "string" ? item.chatId.trim() : "";
+    if (!isValidTelegramChatId(chatId)) {
+      res.status(422).json({
+        ok: false,
+        error: `شناسه چت نامعتبر است: ${chatId || "(خالی)"}`,
+      });
+      return;
+    }
+    const text = typeof item.text === "string" ? item.text.trim() : "";
+    if (text.length > 4096 || (!hasMedia && !text)) {
+      res.status(422).json({
+        ok: false,
+        error: "متن پیام برای هر کانال باید بین ۱ تا ۴۰۹۶ کاراکتر باشد (یا رسانه ضمیمه شود).",
+      });
+      return;
+    }
+    targets.push({
+      channelId: typeof item.channelId === "string" ? item.channelId.trim() : "",
+      chatId,
+      text,
+      rawText: typeof item.rawText === "string" ? item.rawText.trim() : text,
+      parseMode: item.parseMode === "plain" ? "plain" : "HTML",
+      mediaPosition: item.mediaPosition === "bottom" ? "bottom" : "top",
+      boldFirstLine: typeof item.boldFirstLine === "boolean" ? item.boldFirstLine : undefined,
+      disableNotification: Boolean(item.disableNotification),
+      disableWebPagePreview: Boolean(item.disableWebPagePreview),
+      watermark: sanitizeWatermarkInput(item.watermark) ?? undefined,
+    });
+  }
+
+  const runtime = getRuntimeConfig();
+  const applyWatermarkFlag = req.body?.applyWatermark === true;
+  const watermarkSeed = Number.isFinite(Number(req.body?.watermarkSeed))
+    ? Number(req.body?.watermarkSeed)
+    : Date.now();
+  const batchMediaUrl = hasMedia ? safeExternalUrl(mediaData) ?? undefined : undefined;
+
+  let resolvedInput: Awaited<ReturnType<typeof resolveMediaBuffer>> = null;
+  if (hasMedia && mediaType) {
+    const anyNeedsBuffer = targets.some((t) => {
+      const matched = t.channelId ? runtime.channels.find((c) => c.id === t.channelId) : undefined;
+      const wm = t.watermark ?? matched?.watermark;
+      const needsWm = applyWatermarkFlag && Boolean(wm?.enabled);
+      const hasRelays = Boolean(
+        matched &&
+          (DOMESTIC_MESSENGERS.some(
+            (key) => runtime.modules[key] && matched.relays[key]?.enabled && matched.relays[key].target.trim()
+          ) ||
+            SOCIAL_PLATFORMS.some(
+              (key) =>
+                runtime.socialModules?.[key] !== false &&
+                matched.socialRelays?.[key]?.enabled &&
+                matched.socialRelays[key].target.trim()
+            ))
+      );
+      return needsWm || hasRelays;
+    });
+    if (anyNeedsBuffer) {
+      resolvedInput = mediaData.startsWith("data:")
+        ? decodeDataUrlBuffer(mediaData)
+        : await resolveMediaBuffer(mediaData);
+    }
+  }
+
+  const wmBufferCache = new Map<string, MediaBufferAttachment>();
+  const rawBufferAttachment: MediaBufferAttachment | undefined = resolvedInput
+    ? {
+        buffer: resolvedInput.buffer,
+        filename: `dastyar-media.${resolvedInput.ext}`,
+        mime: resolvedInput.mime,
+      }
+    : undefined;
+
+  const results: Array<{
+    channelId: string;
+    chatId: string;
+    ok: boolean;
+    messageId: number;
+    chatLabel: string;
+    error: string;
+    relays: RuntimeRelayOutcome[];
+  }> = [];
+
+  for (const target of targets) {
+    const matchedChannel = target.channelId
+      ? runtime.channels.find((c) => c.id === target.channelId)
+      : undefined;
+    const wmCfg = target.watermark ?? matchedChannel?.watermark;
+    const shouldWm = Boolean(hasMedia && mediaType && applyWatermarkFlag && wmCfg?.enabled);
+
+    let outboundMediaBuffer = rawBufferAttachment;
+    if (shouldWm && resolvedInput && mediaType && wmCfg) {
+      const cacheKey = `${mediaType}:${wmCfg.mode}:${wmCfg.text}:${wmCfg.imageDataUrl ?? ""}:${wmCfg.position}:${wmCfg.opacity}:${wmCfg.size ?? 100}:${wmCfg.position === "random" ? watermarkSeed : 0}`;
+      let cached = wmBufferCache.get(cacheKey);
+      if (!cached) {
+        const wmRes = await applyChannelWatermarkToMedia({
+          input: resolvedInput,
+          mediaKind: mediaType,
+          watermark: wmCfg,
+          seed: watermarkSeed,
+        });
+        cached = {
+          buffer: wmRes.buffer,
+          filename: `dastyar-media.${wmRes.ext}`,
+          mime: wmRes.mime,
+        };
+        wmBufferCache.set(cacheKey, cached);
+      }
+      outboundMediaBuffer = cached;
+    }
+
+    const sendRes = hasMedia
+      ? await sendTelegramMediaPost({
+          chatId: target.chatId,
+          mediaType: mediaType!,
+          mediaSource: mediaData,
+          mediaBuffer: outboundMediaBuffer,
+          caption: target.text,
+          parseMode: target.parseMode,
+          mediaPosition: target.mediaPosition,
+          disableNotification: target.disableNotification,
+          disableWebPagePreview: target.disableWebPagePreview,
+        })
+      : await callTelegramApi<{
+          message_id: number;
+          chat?: { title?: string; username?: string };
+        }>("sendMessage", {
+          chat_id: target.chatId,
+          text: target.text,
+          parse_mode: target.parseMode === "plain" ? undefined : "HTML",
+          disable_notification: target.disableNotification,
+          disable_web_page_preview: target.disableWebPagePreview,
+        });
+
+    const previewSummary = (
+      target.text ||
+      target.rawText ||
+      (mediaType === "video" ? "[ویدیو]" : "[تصویر]")
+    )
+      .replace(/\s+/g, " ")
+      .slice(0, 140);
+
+    if (!sendRes.ok || !sendRes.result) {
+      const errMsg = sendRes.description || "ارسال پیام به تلگرام ناموفق بود.";
+      recordRuntimePublication({
+        source: "web",
+        channelId: matchedChannel?.id || target.channelId || target.chatId,
+        channelName: matchedChannel?.name || target.chatId,
+        chatId: target.chatId,
+        status: "FAILED",
+        messageId: 0,
+        preview: previewSummary,
+        errorMessage: errMsg,
+        relays: [],
+      });
+      void notifyReportsTopics({
+        category: "publish",
+        title: "خطای ارسال گروهی از وب",
+        detail: `${matchedChannel?.name || target.chatId}: ${errMsg}`,
+      });
+      results.push({
+        channelId: target.channelId,
+        chatId: target.chatId,
+        ok: false,
+        messageId: 0,
+        chatLabel: matchedChannel?.name || target.chatId,
+        error: errMsg,
+        relays: [],
+      });
+      continue;
+    }
+
+    let relayResults: RuntimeRelayOutcome[] = [];
+    if (matchedChannel && (target.rawText || hasMedia)) {
+      const [domesticOutcomes, socialOutcomes] = await Promise.all([
+        dispatchDomesticRelays({
+          rawText: target.rawText.slice(0, 4096),
+          hasMedia,
+          channel: matchedChannel,
+          defaultSignature: runtime.defaultChannelSignature,
+          mediaKind: mediaType,
+          mediaBuffer: outboundMediaBuffer,
+        }),
+        dispatchSocialRelays({
+          rawText: target.rawText.slice(0, 4096),
+          hasMedia,
+          channel: matchedChannel,
+          defaultSignature: runtime.defaultChannelSignature,
+          mediaKind: mediaType,
+          mediaBuffer: outboundMediaBuffer,
+          mediaUrl: batchMediaUrl,
+          boldFirstLine: target.boldFirstLine,
+        }),
+      ]);
+      relayResults = [...domesticOutcomes, ...socialOutcomes];
+      const failedRelays = relayResults.filter((r) => !r.ok);
+      if (failedRelays.length > 0) {
+        void notifyReportsTopics({
+          category: "relay",
+          title: "خطای انتشار گروهی در پلتفرم‌های جانبی",
+          detail: `${matchedChannel.name}: ${failedRelays.map((r) => `${r.messenger}: ${r.detail}`).join(" | ")}`,
+        });
+      }
+    }
+
+    const chatLabel =
+      sendRes.result.chat?.title ||
+      sendRes.result.chat?.username ||
+      matchedChannel?.name ||
+      target.chatId;
+
+    recordRuntimePublication({
+      source: "web",
+      channelId: matchedChannel?.id || target.channelId || target.chatId,
+      channelName: chatLabel,
+      chatId: target.chatId,
+      status: "PUBLISHED",
+      messageId: sendRes.result.message_id,
+      preview: previewSummary,
+      errorMessage: "",
+      relays: relayResults,
+    });
+
+    results.push({
+      channelId: target.channelId,
+      chatId: target.chatId,
+      ok: true,
+      messageId: sendRes.result.message_id,
+      chatLabel,
+      error: "",
+      relays: relayResults,
+    });
+  }
+
+  const anySucceeded = results.some((r) => r.ok);
+  res.status(anySucceeded ? 200 : 502).json({ ok: anySucceeded, results });
 });
 
 // Edit an already-published Telegram message
@@ -655,6 +1107,111 @@ studioRouter.post("/telegram/delete-message", requireFirebaseAuth, async (req: F
   res.json({ ok: true });
 });
 
+// Delayed, scheduled & recurring publish job queue
+studioRouter.get("/scheduler/jobs", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
+  const jobs = listScheduledJobs({
+    ownerUid: req.firebaseUser!.uid,
+    isAdmin: req.firebaseUser!.isAdmin,
+  });
+  res.json({ ok: true, jobs });
+});
+
+studioRouter.post("/scheduler/jobs", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
+  const kindRaw = req.body?.kind;
+  const kind: ScheduleKind = VALID_SCHEDULE_KINDS.has(kindRaw) ? kindRaw : "delay";
+  const channelIds = Array.isArray(req.body?.channelIds)
+    ? req.body.channelIds.filter((id: unknown): id is string => typeof id === "string").slice(0, 25)
+    : [];
+  const rawText = typeof req.body?.rawText === "string" ? req.body.rawText : "";
+  const mediaTypeRaw = req.body?.mediaType;
+  const mediaType =
+    mediaTypeRaw === "photo" || mediaTypeRaw === "video" || mediaTypeRaw === "document"
+      ? mediaTypeRaw
+      : undefined;
+  const mediaUrl = typeof req.body?.mediaUrl === "string" ? req.body.mediaUrl.trim() : undefined;
+  if (mediaUrl) {
+    const validDataUrl = /^data:(image\/(png|jpeg|jpg|webp|gif)|video\/(mp4|quicktime));base64,[A-Za-z0-9+/=]+$/i.test(
+      mediaUrl
+    );
+    if (!validDataUrl && safeExternalUrl(mediaUrl) === null) {
+      res.status(422).json({ ok: false, error: "نشانی یا فرمت فایل رسانه معتبر نیست." });
+      return;
+    }
+  }
+
+  const delayNum = Number(req.body?.delayMinutes);
+  const repeatNum = Number(req.body?.repeatIntervalMinutes);
+  const maxRunsNum = Number(req.body?.maxRuns);
+
+  const created = createScheduledJob({
+    workspaceId: typeof req.body?.workspaceId === "string" ? req.body.workspaceId.trim().slice(0, 64) : "default",
+    ownerUid: req.firebaseUser!.uid,
+    channelIds,
+    rawText,
+    mediaType,
+    mediaUrl,
+    boldFirstLine: typeof req.body?.boldFirstLine === "boolean" ? req.body.boldFirstLine : undefined,
+    kind,
+    delayMinutes: Number.isFinite(delayNum) ? delayNum : undefined,
+    runAt: typeof req.body?.runAt === "string" ? req.body.runAt : undefined,
+    repeatIntervalMinutes: Number.isFinite(repeatNum) ? repeatNum : undefined,
+    maxRuns: Number.isFinite(maxRunsNum) && maxRunsNum > 0 ? maxRunsNum : null,
+  });
+
+  if (!created.ok || !created.job) {
+    res.status(422).json({ ok: false, error: created.error || "ثبت زمان‌بندی ناموفق بود." });
+    return;
+  }
+
+  res.status(201).json({ ok: true, job: created.job });
+});
+
+studioRouter.patch("/scheduler/jobs/:id", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
+  const id = String(req.params.id || "").trim();
+  const existing = getScheduledJobById(id);
+  if (!existing) {
+    res.status(404).json({ ok: false, error: "کار زمان‌بندی‌شده یافت نشد." });
+    return;
+  }
+  if (!req.firebaseUser!.isAdmin && existing.ownerUid !== req.firebaseUser!.uid) {
+    res.status(403).json({ ok: false, error: "شما مجاز به تغییر این کار زمان‌بندی‌شده نیستید." });
+    return;
+  }
+  const paused = typeof req.body?.paused === "boolean" ? req.body.paused : undefined;
+  const updated = toggleScheduledJob(id, paused);
+  res.json({ ok: true, job: updated });
+});
+
+studioRouter.post("/scheduler/jobs/:id/run", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
+  const id = String(req.params.id || "").trim();
+  const existing = getScheduledJobById(id);
+  if (!existing) {
+    res.status(404).json({ ok: false, error: "کار زمان‌بندی‌شده یافت نشد." });
+    return;
+  }
+  if (!req.firebaseUser!.isAdmin && existing.ownerUid !== req.firebaseUser!.uid) {
+    res.status(403).json({ ok: false, error: "شما مجاز به اجرای این کار زمان‌بندی‌شده نیستید." });
+    return;
+  }
+  const updated = await runScheduledJobNow(id);
+  res.json({ ok: true, job: updated });
+});
+
+studioRouter.delete("/scheduler/jobs/:id", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
+  const id = String(req.params.id || "").trim();
+  const existing = getScheduledJobById(id);
+  if (!existing) {
+    res.status(404).json({ ok: false, error: "کار زمان‌بندی‌شده یافت نشد." });
+    return;
+  }
+  if (!req.firebaseUser!.isAdmin && existing.ownerUid !== req.firebaseUser!.uid) {
+    res.status(403).json({ ok: false, error: "شما مجاز به حذف این کار زمان‌بندی‌شده نیستید." });
+    return;
+  }
+  deleteScheduledJob(id);
+  res.json({ ok: true });
+});
+
 // Sync active live bot webhook config snapshot from the verified admin dashboard
 studioRouter.post("/bot-runtime/sync", requireFirebaseAdmin, async (req: FirebaseAuthRequest, res: Response) => {
   const body = req.body;
@@ -672,11 +1229,22 @@ studioRouter.post("/bot-runtime/sync", requireFirebaseAdmin, async (req: Firebas
     res.status(422).json({ ok: false, error: "تعداد کانال‌ها بیش از حد مجاز است." });
     return;
   }
-  setRuntimeConfig(body as unknown as StudioConfig);
+  setRuntimeConfig(body as unknown as StudioConfig, {
+    replaceForumBindings: body.replaceForumBindings === true,
+  });
   const commandsSynced = settings.telegramBotToken
     ? await syncTelegramBotCommands().catch(() => false)
     : false;
-  res.json({ ok: true, commandsSynced, syncedAt: new Date().toISOString() });
+  res.json({
+    ok: true,
+    commandsSynced,
+    syncedAt: new Date().toISOString(),
+    topicForumBindings: getForumTopicBindings(),
+  });
+});
+
+studioRouter.get("/bot-runtime/forum-bindings", requireFirebaseAuth, (_req: FirebaseAuthRequest, res: Response) => {
+  res.json({ ok: true, bindings: getForumTopicBindings() });
 });
 
 studioRouter.post("/bot-runtime/reset", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {
@@ -698,8 +1266,12 @@ studioRouter.post("/preview/format", (req: Request, res: Response) => {
   const rawText = typeof req.body?.rawText === "string" ? req.body.rawText.slice(0, 8000) : "";
   const channelId = typeof req.body?.channelId === "string" ? req.body.channelId : "";
   const messengerRaw = req.body?.messenger;
-  const messenger: MessengerKey = VALID_MESSENGERS.has(messengerRaw) ? messengerRaw : "telegram";
+  const messenger: ExtendedMessengerKey = VALID_EXTENDED_MESSENGERS.has(messengerRaw)
+    ? messengerRaw
+    : "telegram";
   const hasMedia = Boolean(req.body?.hasMedia);
+  const boldFirstLine =
+    typeof req.body?.boldFirstLine === "boolean" ? req.body.boldFirstLine : undefined;
 
   const runtime = getRuntimeConfig();
   const channel = runtime.channels.find((c) => c.id === channelId) ?? runtime.channels[0];
@@ -715,6 +1287,7 @@ studioRouter.post("/preview/format", (req: Request, res: Response) => {
       defaultChannelSignature: runtime.defaultChannelSignature,
       messenger,
       hasMedia,
+      boldFirstLine,
     })
   );
 });

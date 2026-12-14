@@ -75,8 +75,47 @@ service cloud.firestore {
         r.igap is string && r.igap.size() <= 100;
     }
 
+    function isValidSocialModulesMap(m) {
+      return m is map &&
+        m.keys().hasAll(['instagram', 'youtube', 'aparat', 'tiktok', 'twitter', 'virasty']) &&
+        m.keys().hasOnly(['instagram', 'youtube', 'aparat', 'tiktok', 'twitter', 'virasty']) &&
+        m.instagram is bool &&
+        m.youtube is bool &&
+        m.aparat is bool &&
+        m.tiktok is bool &&
+        m.twitter is bool &&
+        m.virasty is bool;
+    }
+
+    function isValidSocialRelaysMap(r) {
+      return r is map &&
+        r.keys().hasAll(['instagram', 'youtube', 'aparat', 'tiktok', 'twitter', 'virasty']) &&
+        r.keys().hasOnly(['instagram', 'youtube', 'aparat', 'tiktok', 'twitter', 'virasty']) &&
+        r.instagram is string && r.instagram.size() <= 160 &&
+        r.youtube is string && r.youtube.size() <= 160 &&
+        r.aparat is string && r.aparat.size() <= 160 &&
+        r.tiktok is string && r.tiktok.size() <= 160 &&
+        r.twitter is string && r.twitter.size() <= 160 &&
+        r.virasty is string && r.virasty.size() <= 160;
+    }
+
     function isValidRuleScope(v) {
       return v is string && v in ['off', 'line', 'match'];
+    }
+
+    function isValidTopicGroups(arr) {
+      return arr is list && arr.size() <= 10 &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 40));
+    }
+
+    function isValidRoutingKeywords(arr) {
+      return arr is list && arr.size() <= 20 &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 40));
+    }
+
+    function isValidForumBindings(arr) {
+      return arr is list && arr.size() <= 80 &&
+        (arr.size() == 0 || arr[0] is map);
     }
 
     // --- Validation Blueprints ---
@@ -104,7 +143,7 @@ service cloud.firestore {
 
     function isValidWorkspace(data) {
       return data.keys().hasAll(['ownerId', 'name', 'defaultSignature', 'supportUsername', 'announcementUsername', 'language', 'status', 'modules', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'name', 'defaultSignature', 'supportUsername', 'announcementUsername', 'language', 'status', 'modules', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'defaultSignature', 'supportUsername', 'announcementUsername', 'language', 'status', 'modules', 'socialModules', 'topicForumBindings', 'createdAt', 'updatedAt']) &&
         isValidId(data.ownerId) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         data.defaultSignature is string && data.defaultSignature.size() <= 600 &&
@@ -113,6 +152,8 @@ service cloud.firestore {
         data.language is string && data.language in ['fa', 'ar', 'en'] &&
         data.status is string && data.status in ['ACTIVE', 'SUSPENDED'] &&
         isValidModulesMap(data.modules) &&
+        (!('socialModules' in data) || isValidSocialModulesMap(data.socialModules)) &&
+        (!('topicForumBindings' in data) || isValidForumBindings(data.topicForumBindings)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -127,15 +168,15 @@ service cloud.firestore {
           'relays', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'workspaceId', 'ownerId', 'name', 'chatId', 'isDefault', 'queueMode',
+          'workspaceId', 'ownerId', 'name', 'chatId', 'isDefault', 'topicGroups', 'routingKeywords', 'queueMode',
           'useDefaultSignature', 'signature', 'verifiedTitle', 'generalCleanup',
           'removeTelegramIds', 'removeHashtags', 'removeInternalLinks',
           'removeExternalLinks', 'removeInternalHyperlinks', 'removeExternalHyperlinks',
           'customRules', 'watermarkEnabled', 'watermarkMode', 'watermarkText',
           'watermarkImageUrl', 'watermarkPosition', 'watermarkOpacity', 'watermarkSize',
-          'signaturePosition', 'mediaPosition',
+          'signaturePosition', 'mediaPosition', 'boldFirstLine',
           'fontPreset', 'silentMode', 'disableWebPagePreview',
-          'relays', 'createdAt', 'updatedAt'
+          'relays', 'socialRelays', 'createdAt', 'updatedAt'
         ]) &&
         data.workspaceId == workspaceId && isValidId(data.workspaceId) &&
         isValidId(data.ownerId) &&
@@ -143,6 +184,8 @@ service cloud.firestore {
         data.chatId is string && data.chatId.size() >= 5 && data.chatId.size() <= 64 &&
         data.chatId.matches('^@[a-zA-Z0-9_]{5,32}$|^-?[0-9]{5,20}$') &&
         data.isDefault is bool &&
+        (!('topicGroups' in data) || isValidTopicGroups(data.topicGroups)) &&
+        (!('routingKeywords' in data) || isValidRoutingKeywords(data.routingKeywords)) &&
         data.queueMode is string && data.queueMode in ['IMMEDIATE', 'SCHEDULED', 'RECURRING', 'DRAFT'] &&
         data.useDefaultSignature is bool &&
         data.signature is string && data.signature.size() <= 600 &&
@@ -164,10 +207,12 @@ service cloud.firestore {
         (!('watermarkSize' in data) || (data.watermarkSize is number && data.watermarkSize >= 50 && data.watermarkSize <= 200)) &&
         (!('signaturePosition' in data) || (data.signaturePosition is string && data.signaturePosition in ['start', 'middle', 'end'])) &&
         (!('mediaPosition' in data) || (data.mediaPosition is string && data.mediaPosition in ['top', 'bottom'])) &&
+        (!('boldFirstLine' in data) || data.boldFirstLine is bool) &&
         (!('fontPreset' in data) || (data.fontPreset is string && data.fontPreset in ['default', 'vazirmatn_bold', 'vazirmatn_medium', 'mono'])) &&
         (!('silentMode' in data) || data.silentMode is bool) &&
         (!('disableWebPagePreview' in data) || data.disableWebPagePreview is bool) &&
         isValidRelaysMap(data.relays) &&
+        (!('socialRelays' in data) || isValidSocialRelaysMap(data.socialRelays)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -205,7 +250,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'botName', 'botUsername', 'panelSubtitle', 'supportUsername',
           'announcementUsername', 'defaultSignature',
-          'forceSubscriptionEnabled', 'reportBackupEnabled', 'modules', 'updatedAt'
+          'forceSubscriptionEnabled', 'reportBackupEnabled', 'modules', 'socialModules', 'updatedAt'
         ]) &&
         data.botName is string && data.botName.size() >= 1 && data.botName.size() <= 80 &&
         (!('botUsername' in data) || (data.botUsername is string && data.botUsername.size() <= 32 && data.botUsername.matches('^$|^[a-zA-Z0-9_]{3,32}$'))) &&
@@ -216,6 +261,7 @@ service cloud.firestore {
         data.forceSubscriptionEnabled is bool &&
         data.reportBackupEnabled is bool &&
         isValidModulesMap(data.modules) &&
+        (!('socialModules' in data) || isValidSocialModulesMap(data.socialModules)) &&
         data.updatedAt is timestamp;
     }
 
@@ -348,7 +394,7 @@ service cloud.firestore {
           (existing().ownerId == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'defaultSignature', 'supportUsername', 'announcementUsername',
-              'language', 'modules', 'updatedAt'
+              'language', 'modules', 'socialModules', 'topicForumBindings', 'updatedAt'
             ])) ||
           isAdmin()
         );
@@ -376,15 +422,15 @@ service cloud.firestore {
           incoming().updatedAt == request.time && (
             (isWorkspaceOwner(workspaceId) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'name', 'chatId', 'isDefault', 'queueMode', 'useDefaultSignature',
+                'name', 'chatId', 'isDefault', 'topicGroups', 'routingKeywords', 'queueMode', 'useDefaultSignature',
                 'signature', 'verifiedTitle', 'generalCleanup',
                 'removeTelegramIds', 'removeHashtags', 'removeInternalLinks',
                 'removeExternalLinks', 'removeInternalHyperlinks', 'removeExternalHyperlinks',
                 'customRules', 'watermarkEnabled', 'watermarkMode', 'watermarkText',
                 'watermarkImageUrl', 'watermarkPosition', 'watermarkOpacity', 'watermarkSize',
-                'signaturePosition', 'mediaPosition',
+                'signaturePosition', 'mediaPosition', 'boldFirstLine',
                 'fontPreset', 'silentMode', 'disableWebPagePreview',
-                'relays', 'updatedAt'
+                'relays', 'socialRelays', 'updatedAt'
               ])) ||
             isAdmin()
           );

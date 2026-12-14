@@ -2,26 +2,36 @@ import { CheckCircle2, Plus, Save, ShieldCheck, Shuffle, Trash2, Upload, X } fro
 import React, { useEffect, useState } from "react";
 import {
   CHANNEL_FONT_LABELS,
+  collectChannelGroups,
   DEFAULT_SAMPLE_CAPTION,
+  DEFAULT_TOPIC_GROUP_PRESETS,
   DOMESTIC_GUIDE_MAP,
   DOMESTIC_MESSENGERS,
+  getChannelsForGroup,
   isValidTelegramChatId,
   isValidWatermarkImageUrl,
   MEDIA_POSITION_LABELS,
   MESSENGER_META,
   NAMED_RULE_META,
+  normalizeRoutingKeywordList,
+  normalizeTopicGroupList,
+  normalizeTopicGroupName,
   QUEUE_MODE_LABELS,
   SIGNATURE_POSITION_LABELS,
+  SOCIAL_GUIDE_MAP,
+  SOCIAL_PLATFORMS,
   WATERMARK_POSITION_LABELS,
   type ChannelConfig,
   type ChannelFontPreset,
   type DomesticMessengerKey,
+  type ExtendedMessengerKey,
+  type ForumTopicBinding,
   type MediaPosition,
-  type MessengerKey,
   type NamedRuleKey,
   type QueueMode,
   type RemovalScope,
   type SignaturePosition,
+  type SocialPlatformKey,
   type WatermarkMode,
   type WatermarkPosition,
 } from "../../shared/studio";
@@ -49,8 +59,12 @@ interface WorkspaceChannelsPanelProps {
   defaultSignature: string;
   botConfigured: boolean;
   relaysConfigured: Record<DomesticMessengerKey, boolean>;
+  socialConfigured?: Record<SocialPlatformKey, boolean>;
   onGoToMessengerGuide: () => void;
   platformModules: Record<"rubika" | "bale" | "eitaa" | "soroush" | "igap" | "transfer_bots", boolean>;
+  socialModules?: Record<SocialPlatformKey, boolean>;
+  topicForumBindings: ForumTopicBinding[];
+  onForumBindingsChange: (next: ForumTopicBinding[]) => Promise<boolean> | void;
 }
 
 const RULE_KEYS: NamedRuleKey[] = [
@@ -135,8 +149,12 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
   defaultSignature,
   botConfigured,
   relaysConfigured,
+  socialConfigured,
   onGoToMessengerGuide,
   platformModules,
+  socialModules,
+  topicForumBindings,
+  onForumBindingsChange,
 }) => {
   const [newName, setNewName] = useState("");
   const [newChatId, setNewChatId] = useState("");
@@ -150,9 +168,22 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [draft, setDraft] = useState<StoredChannel | null>(activeChannel);
-  const [previewMessenger, setPreviewMessenger] = useState<MessengerKey>("telegram");
+  const [previewMessenger, setPreviewMessenger] = useState<ExtendedMessengerKey>("telegram");
   const [watermarkError, setWatermarkError] = useState<string | null>(null);
   const [watermarkRandomSeed, setWatermarkRandomSeed] = useState(0);
+  const [customGroupInput, setCustomGroupInput] = useState("");
+  const [keywordsInput, setKeywordsInput] = useState(
+    (activeChannel?.routingKeywords ?? []).join("، ")
+  );
+  const [forumGroupChatId, setForumGroupChatId] = useState(() => topicForumBindings[0]?.chatId ?? "");
+  const [forumOnlyMissing, setForumOnlyMissing] = useState(true);
+  const [forumSetupBusy, setForumSetupBusy] = useState(false);
+  const [forumSetupResult, setForumSetupResult] = useState<{
+    ok: boolean;
+    message: string;
+    steps?: string[];
+    summaryLines?: string[];
+  } | null>(null);
 
   // Custom rule creator state
   const [newRuleLabel, setNewRuleLabel] = useState("");
@@ -162,9 +193,46 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
 
   useEffect(() => {
     setDraft(activeChannel);
+    setKeywordsInput((activeChannel?.routingKeywords ?? []).join("، "));
+    setCustomGroupInput("");
     setSaveNotice(null);
     setWatermarkError(null);
   }, [activeChannel]);
+
+  const availableGroupOptions = React.useMemo(() => {
+    const set = new Map<string, string>();
+    for (const preset of DEFAULT_TOPIC_GROUP_PRESETS) {
+      set.set(preset.toLowerCase(), preset);
+    }
+    for (const summary of collectChannelGroups(channels)) {
+      set.set(summary.name.toLowerCase(), summary.name);
+    }
+    for (const grp of normalizeTopicGroupList(draft?.topicGroups)) {
+      set.set(grp.toLowerCase(), grp);
+    }
+    return Array.from(set.values());
+  }, [channels, draft?.topicGroups]);
+
+  const toggleDraftGroup = (groupName: string) => {
+    if (!draft) return;
+    const clean = normalizeTopicGroupName(groupName);
+    if (!clean) return;
+    const current = normalizeTopicGroupList(draft.topicGroups);
+    const exists = current.some((g) => g.toLowerCase() === clean.toLowerCase());
+    const next = exists
+      ? current.filter((g) => g.toLowerCase() !== clean.toLowerCase())
+      : normalizeTopicGroupList([...current, clean]);
+    setDraft({ ...draft, topicGroups: next });
+  };
+
+  const handleAddCustomGroup = () => {
+    if (!draft) return;
+    const clean = normalizeTopicGroupName(customGroupInput);
+    if (!clean) return;
+    const next = normalizeTopicGroupList([...(draft.topicGroups ?? []), clean]);
+    setDraft({ ...draft, topicGroups: next });
+    setCustomGroupInput("");
+  };
 
   const handleAddCustomRule = () => {
     if (!draft) return;
@@ -297,6 +365,62 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
     }
   };
 
+  const handleAutoSetupForumTopics = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForumSetupResult(null);
+    const cleanChatId = forumGroupChatId.trim();
+    if (!isValidTelegramChatId(cleanChatId)) {
+      setForumSetupResult({
+        ok: false,
+        message: "شناسه گروه تلگرام معتبر نیست. مثال: -1001234567890 یا @group_username",
+      });
+      return;
+    }
+
+    setForumSetupBusy(true);
+    try {
+      const res = await authedFetch("/api/telegram/forum/setup-topics", {
+        method: "POST",
+        body: JSON.stringify({ chatId: cleanChatId, onlyMissing: forumOnlyMissing }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        steps?: string[];
+        chatTitle?: string;
+        createdCount?: number;
+        skippedCount?: number;
+        summaryLines?: string[];
+        bindings?: ForumTopicBinding[];
+      };
+
+      if (!res.ok || !data.ok) {
+        setForumSetupResult({
+          ok: false,
+          message: data.error || "ساخت خودکار تاپیک‌ها انجام نشد.",
+          steps: data.steps,
+        });
+        return;
+      }
+
+      if (Array.isArray(data.bindings)) {
+        await onForumBindingsChange(data.bindings);
+      }
+      setForumSetupResult({
+        ok: true,
+        message: `گروه «${data.chatTitle || cleanChatId}» آماده شد: ${data.createdCount ?? 0} تاپیک ساخته شد (${data.skippedCount ?? 0} مورد از قبل متصل بود).`,
+        summaryLines: data.summaryLines,
+      });
+    } catch {
+      setForumSetupResult({
+        ok: false,
+        message: "ارتباط با سرور برای ساخت تاپیک‌ها برقرار نشد.",
+      });
+    } finally {
+      setForumSetupBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Add & list channels */}
@@ -400,6 +524,11 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                         </button>
                         {ch.isDefault && (
                           <span className="mr-2 text-xs text-sky-700">· پیش‌فرض</span>
+                        )}
+                        {ch.topicGroups && ch.topicGroups.length > 0 && (
+                          <span className="mr-2 text-xs text-slate-500">
+                            · {ch.topicGroups.join("، ")}
+                          </span>
                         )}
                       </td>
                       <td className="py-2.5 pr-3 font-mono text-xs text-slate-600" dir="ltr">
@@ -534,6 +663,15 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                 />
                 <span>غیرفعال‌سازی پیش‌نمایش لینک</span>
               </label>
+              <label className="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={draft.boldFirstLine !== false}
+                  onChange={(e) => setDraft({ ...draft, boldFirstLine: e.target.checked })}
+                  className="h-4 w-4 rounded border-slate-300 accent-sky-600"
+                />
+                <span>تیتر بولد خودکار خط اول (تیتر خبری)</span>
+              </label>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
@@ -557,6 +695,92 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                 ))}
               </div>
             </div>
+          </div>
+
+          {/* Topic Groups & Auto-Routing Keywords */}
+          <div className="space-y-4 p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  دسته‌بندی موضوعی و کلیدواژه‌های هدایت هوشمند
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  کانال‌ها را در گروه‌های موضوعی (مثلاً «سیاسی» یا «ورزشی») دسته‌بندی کنید تا در وب و
+                  ربات تلگرام با یک انتخاب یا هشتگ <span className="font-mono" dir="ltr">#سیاسی</span> به همهٔ کانال‌های همان موضوع ارسال شود.
+                </p>
+              </div>
+              <span className="font-mono text-xs tabular-nums text-slate-500">
+                {(draft.topicGroups ?? []).length} / 10 گروه
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {availableGroupOptions.map((grp) => {
+                const active = (draft.topicGroups ?? []).some(
+                  (g) => g.toLowerCase() === grp.toLowerCase()
+                );
+                return (
+                  <button
+                    key={grp}
+                    type="button"
+                    onClick={() => toggleDraftGroup(grp)}
+                    className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      active
+                        ? "border-sky-600 bg-sky-50 text-sky-800"
+                        : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900"
+                    }`}
+                  >
+                    {active ? `✓ ${grp}` : grp}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+              <div className="flex gap-2 sm:col-span-5">
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={customGroupInput}
+                  onChange={(e) => setCustomGroupInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddCustomGroup();
+                    }
+                  }}
+                  placeholder="نام گروه دلخواه (مثلاً اقتصادی)..."
+                  className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-sky-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={!customGroupInput.trim() || (draft.topicGroups ?? []).length >= 10}
+                  onClick={handleAddCustomGroup}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-45"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>افزودن</span>
+                </button>
+              </div>
+              <label className="block sm:col-span-7">
+                <input
+                  type="text"
+                  maxLength={400}
+                  value={keywordsInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setKeywordsInput(val);
+                    const parsed = normalizeRoutingKeywordList(val.split(/[،,\n]+/));
+                    setDraft({ ...draft, routingKeywords: parsed });
+                  }}
+                  placeholder="کلیدواژه‌های تشخیص خودکار (با کاما جدا کنید: مجلس، انتخابات، دولت)"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-sky-600 focus:outline-none"
+                />
+              </label>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              در حالت «تشخیص خودکار» یا با نوشتن <span className="font-mono" dir="ltr">!نام_گروه</span> / <span className="font-mono" dir="ltr">#نام_گروه</span> در متن ارسالی به ربات، پیام خودکار به همهٔ کانال‌های عضو آن گروه فرستاده می‌شود.
+            </p>
           </div>
 
           {/* Cleanup rules */}
@@ -1144,6 +1368,80 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
               })}
             </div>
           </div>
+
+          {/* Social & Video platforms for this channel */}
+          <div className="p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  مقصدهای شبکه‌های اجتماعی و ویدیویی این کانال
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  علاوه بر پیام‌رسان‌های داخلی، پست‌های واجد شرایط (مطابق محدودیت عکس/ویدیوی هر شبکه) به پلتفرم‌های انتخاب‌شده ارسال می‌شوند.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onGoToMessengerGuide}
+                className="whitespace-nowrap text-xs font-semibold text-sky-700 hover:underline"
+              >
+                تنظیم توکن و راهنمای شبکه‌ها
+              </button>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              {SOCIAL_PLATFORMS.filter((key) => socialModules?.[key] !== false).map((key) => {
+                const currentSocial = draft.socialRelays?.[key] ?? { enabled: false, target: "" };
+                const guide = SOCIAL_GUIDE_MAP[key];
+                const ready = Boolean(socialConfigured?.[key]);
+                return (
+                  <label key={key} className="block text-xs font-semibold text-slate-700">
+                    <div className="flex items-center justify-between gap-2">
+                      <span>
+                        {guide.emoji} {MESSENGER_META[key].nameFa}
+                      </span>
+                      <span
+                        className={`text-[11px] font-medium ${
+                          ready ? "text-emerald-700" : "text-amber-700"
+                        }`}
+                      >
+                        {ready ? "توکن متصل" : `نیازمند ${guide.envName}`}
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      maxLength={140}
+                      value={currentSocial.target}
+                      onChange={(e) => {
+                        const target = e.target.value;
+                        const prevRelays = draft.socialRelays ?? {
+                          instagram: { enabled: false, target: "" },
+                          youtube: { enabled: false, target: "" },
+                          aparat: { enabled: false, target: "" },
+                          tiktok: { enabled: false, target: "" },
+                          twitter: { enabled: false, target: "" },
+                          virasty: { enabled: false, target: "" },
+                        };
+                        setDraft({
+                          ...draft,
+                          socialRelays: {
+                            ...prevRelays,
+                            [key]: { enabled: target.trim().length > 0, target },
+                          },
+                        });
+                      }}
+                      placeholder={guide.targetPlaceholder}
+                      className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs font-normal"
+                    />
+                    <span className="mt-1 block text-[11px] font-normal text-slate-500">
+                      {guide.mediaRequirementLabel}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
         </section>
 
         <aside className="xl:sticky xl:top-20 xl:col-span-4">
@@ -1164,6 +1462,222 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
         </aside>
         </div>
       )}
+
+      {/* Telegram Forum Topics bindings guide & live overview */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              اتصال گروه تلگرامی موضوع‌دار (Forum Topics) به کانال‌ها
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              می‌توانید یک سوپرگروه تلگرامی با قابلیت Topics بسازید و هر تاپیک را به یک گروه موضوعی متصل
+              کنید؛ هر خبر یا فورواردی که ادمین در آن تاپیک بفرستد خودکار در کانال‌های آن موضوع منتشر
+              می‌شود.
+            </p>
+          </div>
+          <span className="font-mono text-xs tabular-nums text-slate-500">
+            {topicForumBindings.length} اتصال فعال
+          </span>
+        </div>
+
+        <ol className="mt-4 grid grid-cols-1 gap-3 border-t border-slate-100 pt-4 text-xs text-slate-700 md:grid-cols-3">
+          <li className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+            <span className="font-bold text-slate-900">۱. ساخت گروه و روشن کردن Topics</span>
+            <p className="mt-1 leading-5 text-slate-600">
+              یک گروه تلگرامی بسازید و در تنظیمات گروه گزینه Topics (موضوعات) را یک‌بار روشن (ON) کنید
+              (تلگرام به ربات اجازه تغییر تنظیمات پایه گروه را نمی‌دهد).
+            </p>
+          </li>
+          <li className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+            <span className="font-bold text-slate-900">۲. افزودن ربات به عنوان ادمین</span>
+            <p className="mt-1 leading-5 text-slate-600">
+              ربات{" "}
+              <span className="font-mono font-semibold text-slate-900" dir="ltr">
+                @{botUsername.replace(/^@/, "")}
+              </span>{" "}
+              را به گروه اضافه کرده و دسترسی ادمین شامل{" "}
+              <span className="font-semibold text-slate-900">Manage Topics</span> بدهید.
+            </p>
+          </li>
+          <li className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+            <span className="font-bold text-slate-900">۳. ساخت خودکار همه تاپیک‌ها</span>
+            <p className="mt-1 leading-5 text-slate-600">
+              در فرم زیر شناسه گروه را بزنید یا داخل خود گروه دستور{" "}
+              <code className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-sky-800" dir="ltr">
+                /setupgroup
+              </code>{" "}
+              را بفرستید تا ۶ دسته موضوعی، همه کانال‌های شما و تاپیک گزارش خطا خودکار ساخته شوند.
+            </p>
+          </li>
+        </ol>
+
+        {/* Automated Forum Topics Builder */}
+        <form
+          onSubmit={(e) => void handleAutoSetupForumTopics(e)}
+          className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900">
+                ساخت و اتصال خودکار همه تاپیک‌ها در گروه تلگرام
+              </h3>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                شامل دسته‌های عمومی، سیاسی، ورزشی، اقتصادی، فناوری، فرهنگی + تاپیک اختصاصی برای تک‌تک{" "}
+                {channels.length} کانال شما + تاپیک گزارشات و باگ‌های ربات.
+              </p>
+            </div>
+            {!isAdmin && (
+              <span className="text-[11px] font-semibold text-amber-700">
+                برای اجرای مستقیم از پنل، دسترسی مدیر کل لازم است (یا داخل گروه /setupgroup بفرستید).
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-center">
+            <input
+              type="text"
+              dir="ltr"
+              maxLength={64}
+              value={forumGroupChatId}
+              onChange={(e) => setForumGroupChatId(e.target.value)}
+              placeholder="-1001234567890 یا @group_username"
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs sm:col-span-5"
+            />
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 sm:col-span-3">
+              <input
+                type="checkbox"
+                checked={forumOnlyMissing}
+                onChange={(e) => setForumOnlyMissing(e.target.checked)}
+                className="h-4 w-4 rounded accent-sky-600"
+              />
+              <span>فقط تاپیک‌های جدید ساخته شوند</span>
+            </label>
+            <button
+              type="submit"
+              disabled={forumSetupBusy || !isAdmin || !botConfigured || !forumGroupChatId.trim()}
+              className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45 sm:col-span-4"
+            >
+              <span>
+                {forumSetupBusy
+                  ? "در حال ساخت تاپیک‌ها در تلگرام..."
+                  : "ساخت و اتصال خودکار همه تاپیک‌ها"}
+              </span>
+            </button>
+          </div>
+
+          {forumSetupResult && (
+            <div
+              className={`rounded-lg border p-3 text-xs ${
+                forumSetupResult.ok
+                  ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
+                  : "border-amber-200 bg-amber-50/80 text-amber-950"
+              }`}
+            >
+              <p className="font-bold">{forumSetupResult.message}</p>
+              {forumSetupResult.steps && forumSetupResult.steps.length > 0 && (
+                <ol className="mt-2 list-inside list-decimal space-y-1 text-[11px] leading-5">
+                  {forumSetupResult.steps.map((s, idx) => (
+                    <li key={idx}>{s}</li>
+                  ))}
+                </ol>
+              )}
+              {forumSetupResult.summaryLines && forumSetupResult.summaryLines.length > 0 && (
+                <div className="mt-2 max-h-40 overflow-y-auto border-t border-emerald-200/70 pt-2 text-[11px] leading-5">
+                  {forumSetupResult.summaryLines.map((line, idx) => (
+                    <div key={idx}>{line}</div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </form>
+
+        {topicForumBindings.length > 0 ? (
+          <div className="mt-4 overflow-x-auto border-t border-slate-100 pt-3">
+            <table className="w-full min-w-[600px] text-right text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 font-semibold text-slate-500">
+                  <th className="py-2">گروه تلگرام</th>
+                  <th className="py-2 pr-3">تاپیک</th>
+                  <th className="py-2 pr-3">نوع اتصال</th>
+                  <th className="py-2 pr-3">مقصد</th>
+                  <th className="w-10 py-2" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {topicForumBindings.map((b) => {
+                  const tType = b.targetType || "group";
+                  const targetChannel =
+                    tType === "channel" && b.targetChannelId
+                      ? channels.find((c) => c.id === b.targetChannelId)
+                      : undefined;
+                  const matchedCount = getChannelsForGroup(channels, b.groupName).length;
+                  return (
+                    <tr key={b.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 font-semibold text-slate-900">
+                        {b.chatTitle}
+                        <span className="mr-2 font-mono text-[11px] font-normal text-slate-400" dir="ltr">
+                          {b.chatId}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 text-slate-700">
+                        {b.topicTitle}{" "}
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400" dir="ltr">
+                          #{b.threadId}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 font-semibold text-slate-600">
+                        {tType === "reports"
+                          ? "گزارشات ربات"
+                          : tType === "channel"
+                            ? "کانال مستقیم"
+                            : `دسته: ${b.groupName}`}
+                      </td>
+                      <td className="py-2.5 pr-3 tabular-nums text-slate-700">
+                        {tType === "reports"
+                          ? "ارسال خودکار خطاها و عیب‌یابی"
+                          : tType === "channel"
+                            ? targetChannel
+                              ? `${targetChannel.name} (${targetChannel.chatId})`
+                              : b.groupName
+                            : `${matchedCount} کانال`}
+                      </td>
+                      <td className="py-2.5 text-left">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          aria-label={`حذف اتصال ${b.topicTitle}`}
+                          onClick={() =>
+                            void onForumBindingsChange(
+                              topicForumBindings.filter((item) => item.id !== b.id)
+                            )
+                          }
+                          className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
+            هنوز تاپیکی به ربات متصل نشده است؛ پس از ساخت خودکار تاپیک‌ها یا اجرای{" "}
+            <span className="font-mono text-slate-700" dir="ltr">
+              /setupgroup
+            </span>{" "}
+            و{" "}
+            <span className="font-mono text-slate-700" dir="ltr">
+              /bindtopic
+            </span>{" "}
+            در گروه تلگرامی شما، لیست اتصالات به‌صورت خودکار اینجا نمایش داده می‌شود.
+          </p>
+        )}
+      </section>
     </div>
   );
 };
