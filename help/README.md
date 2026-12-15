@@ -32,7 +32,8 @@
 - **[پروتکل همکاری با Google AI Studio](AI_STUDIO_COLLABORATION_FA.md)** — حفظ تغییرات شاخه main و جلوگیری از تداخل
 - **[ساختار هدف Repository](REPOSITORY_STRUCTURE_FA.md)** — درخت معماری مقصد، مرز سرویس‌ها، مالکیت داده و قواعد مهاجرت
 - **[گزارش شناسایی سورس Python](PYTHON_SOURCE_DISCOVERY_FA.md)** — منابع بررسی‌شده، نتیجه فعلی و مسیر بازیابی نسخه اولیه ربات
-- **[گزارش انتقال کامل Snapshot سورس Python](PYTHON_SOURCE_IMPORT_REPORT_FA.md)** — ۳۹۴ فایل منتقل‌شده، پاک‌سازی مقادیر آزمایشی، Commitها و وضعیت گام‌های اجرایی بعدی
+- **[گزارش انتقال Snapshot سورس Python](PYTHON_SOURCE_IMPORT_REPORT_FA.md)** — منشأ، شمارش فایل‌ها و پاک‌سازی اطلاعات حساس
+- **[ممیزی تطبیق قابلیت‌ها و شکاف مهاجرت Python](PYTHON_SOURCE_FEATURE_GAP_AUDIT_FA.md)** — مقایسه React/TypeScript فعلی با سورس Python و وضعیت انجام‌شده/نیمه‌کامل/مهاجرت‌نشده
 
 ## کجا شروع کنم؟
 
