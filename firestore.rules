@@ -349,7 +349,7 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isVerified() &&
+      allow create: if (isVerified() || isAdmin()) &&
         isValidId(userId) &&
         isOwner(userId) &&
         isValidUserProfile(incoming(), userId) &&
@@ -358,7 +358,7 @@ service cloud.firestore {
         incoming().status == 'ACTIVE' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerified() &&
+      allow update: if (isVerified() || isAdmin()) &&
         isValidId(userId) &&
         isValidUserProfile(incoming(), userId) &&
         incoming().createdAt == existing().createdAt &&
@@ -380,33 +380,37 @@ service cloud.firestore {
     match /workspaces/{workspaceId} {
       allow get: if isSignedIn() && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
-      allow create: if isVerified() &&
+      allow create: if (isVerified() || isAdmin()) &&
         isValidId(workspaceId) &&
         isValidWorkspace(incoming()) &&
         incoming().ownerId == request.auth.uid &&
         incoming().status == 'ACTIVE' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerified() &&
+      allow update: if (isVerified() || isAdmin()) &&
         isValidId(workspaceId) &&
         isValidWorkspace(incoming()) &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdAt == existing().createdAt &&
+        ((!('ownerId' in existing()) || !(existing().ownerId is string) || !isValidId(existing().ownerId))
+          ? incoming().ownerId == request.auth.uid
+          : incoming().ownerId == existing().ownerId) &&
+        ((!('createdAt' in existing()) || !(existing().createdAt is timestamp))
+          ? incoming().createdAt == request.time
+          : incoming().createdAt == existing().createdAt) &&
         incoming().updatedAt == request.time && (
-          (existing().ownerId == request.auth.uid &&
+          (('ownerId' in existing()) && existing().ownerId == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'defaultSignature', 'supportUsername', 'announcementUsername',
               'language', 'modules', 'socialModules', 'topicForumBindings', 'updatedAt'
             ])) ||
           isAdmin()
         );
-      allow delete: if isVerified() && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow delete: if (isVerified() || isAdmin()) && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
 
       // Per-channel settings guarded by Master Gate
       match /channels/{channelId} {
         allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(channelId) && (isWorkspaceOwner(workspaceId) || isAdmin());
         allow list: if isSignedIn() && isValidId(workspaceId) && (isWorkspaceOwner(workspaceId) || isAdmin());
-        allow create: if isVerified() &&
+        allow create: if (isVerified() || isAdmin()) &&
           isValidId(workspaceId) &&
           isValidId(channelId) &&
           isValidChannel(incoming(), workspaceId) &&
@@ -414,13 +418,19 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           isWorkspaceOwner(workspaceId);
-        allow update: if isVerified() &&
+        allow update: if (isVerified() || isAdmin()) &&
           isValidId(workspaceId) &&
           isValidId(channelId) &&
           isValidChannel(incoming(), workspaceId) &&
-          incoming().ownerId == existing().ownerId &&
-          incoming().workspaceId == existing().workspaceId &&
-          incoming().createdAt == existing().createdAt &&
+          ((!('ownerId' in existing()) || !(existing().ownerId is string) || !isValidId(existing().ownerId))
+            ? incoming().ownerId == request.auth.uid
+            : incoming().ownerId == existing().ownerId) &&
+          ((!('workspaceId' in existing()) || existing().workspaceId != workspaceId)
+            ? incoming().workspaceId == workspaceId
+            : incoming().workspaceId == existing().workspaceId) &&
+          ((!('createdAt' in existing()) || !(existing().createdAt is timestamp))
+            ? incoming().createdAt == request.time
+            : incoming().createdAt == existing().createdAt) &&
           incoming().updatedAt == request.time && (
             (isWorkspaceOwner(workspaceId) &&
               incoming().diff(existing()).affectedKeys().hasOnly([
@@ -436,14 +446,14 @@ service cloud.firestore {
               ])) ||
             isAdmin()
           );
-        allow delete: if isVerified() && isValidId(workspaceId) && isValidId(channelId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow delete: if (isVerified() || isAdmin()) && isValidId(workspaceId) && isValidId(channelId) && (isWorkspaceOwner(workspaceId) || isAdmin());
       }
 
       // Workspace published posts guarded by Master Gate + terminal DELETED lock
       match /posts/{postId} {
         allow get: if isSignedIn() && isValidId(workspaceId) && isValidId(postId) && (isWorkspaceOwner(workspaceId) || isAdmin());
         allow list: if isSignedIn() && isValidId(workspaceId) && (isWorkspaceOwner(workspaceId) || isAdmin());
-        allow create: if isVerified() &&
+        allow create: if (isVerified() || isAdmin()) &&
           isValidId(workspaceId) &&
           isValidId(postId) &&
           isValidPost(incoming(), workspaceId) &&
@@ -451,7 +461,7 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
           isWorkspaceOwner(workspaceId);
-        allow update: if isVerified() &&
+        allow update: if (isVerified() || isAdmin()) &&
           isValidId(workspaceId) &&
           isValidId(postId) &&
           isValidPost(incoming(), workspaceId) &&
@@ -466,7 +476,7 @@ service cloud.firestore {
               ])) ||
             isAdmin()
           );
-        allow delete: if isVerified() && isValidId(workspaceId) && isValidId(postId) && (isWorkspaceOwner(workspaceId) || isAdmin());
+        allow delete: if (isVerified() || isAdmin()) && isValidId(workspaceId) && isValidId(postId) && (isWorkspaceOwner(workspaceId) || isAdmin());
       }
     }
 
@@ -533,7 +543,7 @@ service cloud.firestore {
     match /subscriptionRequests/{requestId} {
       allow get: if isSignedIn() && isValidId(requestId) && (existing().ownerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
-      allow create: if isVerified() &&
+      allow create: if (isVerified() || isAdmin()) &&
         isValidId(requestId) &&
         isValidSubscriptionRequest(incoming()) &&
         incoming().ownerId == request.auth.uid &&
@@ -541,7 +551,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         isWorkspaceOwner(incoming().workspaceId);
-      allow update: if isVerified() &&
+      allow update: if (isVerified() || isAdmin()) &&
         isValidId(requestId) &&
         isValidSubscriptionRequest(incoming()) &&
         incoming().ownerId == existing().ownerId &&

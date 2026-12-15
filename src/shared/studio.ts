@@ -101,22 +101,195 @@ export const TOPIC_ROUTING_MODE_LABELS: Record<TopicRoutingMode, string> = {
 };
 
 export const DEFAULT_TOPIC_GROUP_PRESETS = [
+  "عمومی",
   "سیاسی",
   "ورزشی",
   "اقتصادی",
   "فناوری",
   "فرهنگی",
-  "عمومی",
+  "بین‌الملل",
 ] as const;
 
 export const TOPIC_GROUP_KEYWORD_PRESETS: Record<string, string[]> = {
-  سیاسی: ["دولت", "مجلس", "رئیس‌جمهور", "وزارت", "انتخابات", "دیپلماسی", "سیاست"],
-  ورزشی: ["فوتبال", "لیگ برتر", "تیم ملی", "پرسپولیس", "استقلال", "المپیک", "مسابقات"],
-  اقتصادی: ["بورس", "دلار", "طلا", "سکه", "تورم", "بانک مرکزی", "اقتصاد"],
-  فناوری: ["هوش مصنوعی", "اپل", "گوگل", "اینترنت", "امنیت سایبری", "استارتاپ", "فناوری"],
-  فرهنگی: ["سینما", "جشنواره", "کتاب", "موسیقی", "تئاتر", "نمایشگاه", "فرهنگ"],
-  عمومی: ["فوری", "اطلاعیه", "گزارش", "شهر", "هواشناسی", "حوادث", "خبر"],
+  عمومی: [
+    "فوری",
+    "اطلاعیه",
+    "گزارش",
+    "شهر",
+    "هواشناسی",
+    "حوادث",
+    "خبر",
+    "شهرداری",
+    "ترافیک",
+    "استان",
+    "خدمات",
+    "سلامت",
+    "آموزش",
+    "زلزله",
+    "تعطیلی",
+    "پلیس",
+  ],
+  سیاسی: [
+    "دولت",
+    "مجلس",
+    "رئیس‌جمهور",
+    "وزارت",
+    "انتخابات",
+    "دیپلماسی",
+    "سیاست",
+    "قوه قضائیه",
+    "قانون",
+    "نماینده",
+    "کابینه",
+    "لایحه",
+    "مصوبه",
+    "وزیر",
+    "شورا",
+    "سخنگو",
+  ],
+  ورزشی: [
+    "فوتبال",
+    "لیگ برتر",
+    "تیم ملی",
+    "پرسپولیس",
+    "استقلال",
+    "المپیک",
+    "مسابقات",
+    "والیبال",
+    "کشتی",
+    "جام جهانی",
+    "تراکتور",
+    "سپاهان",
+    "نقل و انتقالات",
+    "فدراسیون",
+    "مدال",
+    "قهرمانی",
+  ],
+  اقتصادی: [
+    "بورس",
+    "دلار",
+    "طلا",
+    "سکه",
+    "تورم",
+    "بانک مرکزی",
+    "اقتصاد",
+    "قیمت",
+    "ارز",
+    "خودرو",
+    "مسکن",
+    "نفت",
+    "یارانه",
+    "وام",
+    "مالیات",
+    "گمرک",
+  ],
+  فناوری: [
+    "هوش مصنوعی",
+    "اپل",
+    "گوگل",
+    "اینترنت",
+    "امنیت سایبری",
+    "استارتاپ",
+    "فناوری",
+    "موبایل",
+    "اندروید",
+    "آیفون",
+    "تلگرام",
+    "مایکروسافت",
+    "هک",
+    "نرم‌افزار",
+    "تراشه",
+    "رباتیک",
+  ],
+  فرهنگی: [
+    "سینما",
+    "جشنواره",
+    "کتاب",
+    "موسیقی",
+    "تئاتر",
+    "نمایشگاه",
+    "فرهنگ",
+    "فیلم",
+    "سریال",
+    "هنر",
+    "میراث فرهنگی",
+    "کنسرت",
+    "شعر",
+    "ادبیات",
+    "رسانه",
+    "بازیگر",
+  ],
+  بین‌الملل: [
+    "بین‌الملل",
+    "جهان",
+    "سازمان ملل",
+    "اروپا",
+    "آمریکا",
+    "خاورمیانه",
+    "دیپلماتیک",
+    "تحریم",
+    "مذاکره",
+    "توافق",
+    "کاخ سفید",
+    "روسیه",
+    "چین",
+    "اتحادیه اروپا",
+    "بحران",
+    "اجلاس",
+  ],
 };
+
+export interface KeywordBankCategory {
+  category: string;
+  description: string;
+  sampleTag: string;
+  keywords: string[];
+}
+
+export const TOPIC_KEYWORD_BANK: KeywordBankCategory[] = [
+  {
+    category: "عمومی",
+    description: "اخبار شهری، اطلاع‌رسانی فوری، هواشناسی، حوادث و خدمات روزمره",
+    sampleTag: "#عمومی",
+    keywords: TOPIC_GROUP_KEYWORD_PRESETS["عمومی"],
+  },
+  {
+    category: "سیاسی",
+    description: "مصوبات دولت و مجلس، قوانین، انتخابات و مواضع رسمی",
+    sampleTag: "#سیاسی",
+    keywords: TOPIC_GROUP_KEYWORD_PRESETS["سیاسی"],
+  },
+  {
+    category: "ورزشی",
+    description: "نتایج زنده، لیگ برتر، تیم ملی، رشته‌های المپیکی و حواشی ورزشی",
+    sampleTag: "#ورزشی",
+    keywords: TOPIC_GROUP_KEYWORD_PRESETS["ورزشی"],
+  },
+  {
+    category: "اقتصادی",
+    description: "نرخ ارز، طلا و سکه، بورس، خودرو، مسکن، بانک و سیاست‌های مالی",
+    sampleTag: "#اقتصادی",
+    keywords: TOPIC_GROUP_KEYWORD_PRESETS["اقتصادی"],
+  },
+  {
+    category: "فناوری",
+    description: "هوش مصنوعی، گجت‌ها، موبایل، امنیت سایبری و اکوسیستم استارتاپی",
+    sampleTag: "#فناوری",
+    keywords: TOPIC_GROUP_KEYWORD_PRESETS["فناوری"],
+  },
+  {
+    category: "فرهنگی",
+    description: "سینما، تلویزیون، جشنواره‌ها، کتاب، موسیقی و رویدادهای هنری",
+    sampleTag: "#فرهنگی",
+    keywords: TOPIC_GROUP_KEYWORD_PRESETS["فرهنگی"],
+  },
+  {
+    category: "بین‌الملل",
+    description: "تحولات جهانی، مذاکرات، نهادهای بین‌المللی و اخبار منطقه",
+    sampleTag: "#بین‌الملل",
+    keywords: TOPIC_GROUP_KEYWORD_PRESETS["بین‌الملل"],
+  },
+];
 
 export const TOPIC_ROUTING_SAMPLE_TEXTS: Array<{ label: string; text: string }> = [
   {
@@ -131,6 +304,10 @@ export const TOPIC_ROUTING_SAMPLE_TEXTS: Array<{ label: string; text: string }> 
     label: "نمونه اقتصادی",
     text: "آخرین نرخ دلار، طلا و سکه در بازار امروز همراه با تحلیل شاخص بورس تهران.",
   },
+  {
+    label: "نمونه بین‌الملل",
+    text: "گزارش تحولات مهم بین‌الملل و نشست جدید سازمان ملل درباره توافق‌های منطقه‌ای در اروپا و خاورمیانه.",
+  },
 ];
 
 export type ForumTopicTargetType = "group" | "channel" | "reports";
@@ -144,6 +321,7 @@ export interface ForumTopicBinding {
   groupName: string;
   targetType?: ForumTopicTargetType;
   targetChannelId?: string;
+  targetChannelIds?: string[];
 }
 
 export interface ChannelConfig {
@@ -238,16 +416,20 @@ export function computeNextRecurringRunMs(options: {
     : 210; // Asia/Tehran +03:30 default
   const tzOffsetMs = tzOffsetMin * 60_000;
 
+  const hasExplicitClockTime =
+    typeof options.scheduledTime === "string" &&
+    /^\d{1,2}:\d{1,2}$/.test(options.scheduledTime.trim());
+
   if (unit === "minutes") {
     return fromMs + Math.min(525_600, every) * 60_000;
   }
   if (unit === "hours") {
     return fromMs + Math.min(8760, every) * 3_600_000;
   }
-  if (unit === "days") {
+  if (unit === "days" && !hasExplicitClockTime) {
     return fromMs + Math.min(365, every) * 86_400_000;
   }
-  if (unit === "weeks") {
+  if (unit === "weeks" && !hasExplicitClockTime) {
     return fromMs + Math.min(52, every) * 7 * 86_400_000;
   }
 
@@ -264,6 +446,22 @@ export function computeNextRecurringRunMs(options: {
       0
     )
   );
+
+  if (unit === "days") {
+    const stepDays = Math.min(365, every);
+    if (candidate.getTime() <= shifted.getTime() + 60_000) {
+      candidate.setUTCDate(candidate.getUTCDate() + stepDays);
+    }
+    return candidate.getTime() - tzOffsetMs;
+  }
+
+  if (unit === "weeks") {
+    const stepDays = Math.min(52, every) * 7;
+    if (candidate.getTime() <= shifted.getTime() + 60_000) {
+      candidate.setUTCDate(candidate.getUTCDate() + stepDays);
+    }
+    return candidate.getTime() - tzOffsetMs;
+  }
 
   if (unit === "daily_time") {
     if (candidate.getTime() <= shifted.getTime() + 15_000) {
@@ -307,8 +505,16 @@ export function formatScheduleRecurrenceLabel(job: Pick<
     const wdLabel = PERSIAN_WEEKDAYS.find((w) => w.value === (job.scheduledWeekday ?? 6))?.label ?? "شنبه";
     return `هر ${wdLabel} ساعت ${job.scheduledTime || "09:00"}`;
   }
-  if (unit === "weeks") return `هر ${every} هفته`;
-  if (unit === "days") return `هر ${every} روز`;
+  if (unit === "weeks") {
+    return job.scheduledTime
+      ? `هر ${every} هفته ساعت ${job.scheduledTime}`
+      : `هر ${every} هفته`;
+  }
+  if (unit === "days") {
+    return job.scheduledTime
+      ? `هر ${every} روز ساعت ${job.scheduledTime}`
+      : `هر ${every} روز`;
+  }
   if (unit === "hours") return `هر ${every} ساعت`;
   if (every >= 1440 && every % 1440 === 0) return `هر ${every / 1440} روز`;
   if (every >= 60 && every % 60 === 0) return `هر ${every / 60} ساعت`;
@@ -846,22 +1052,30 @@ export function createDefaultCleanup(): ChannelCleanupConfig {
   };
 }
 
+export function buildDefaultChannelFollowSignature(name: string, chatId: string): string {
+  const cleanId = normalizeTelegramChatIdInput(chatId);
+  const cleanName = name.trim() || cleanId || "کانال";
+  const targetHandle = cleanId || cleanName;
+  return `${cleanName} را دنبال کنید:\n${targetHandle}`.slice(0, 600);
+}
+
 export function createDefaultChannel(
   id: string,
   name: string,
   chatId: string,
   isDefault = false
 ): ChannelConfig {
+  const normalizedChatId = normalizeTelegramChatIdInput(chatId);
   return {
     id,
     name,
-    chatId,
+    chatId: normalizedChatId,
     isDefault,
     topicGroups: [],
     routingKeywords: [],
     queueMode: "IMMEDIATE",
-    useDefaultSignature: true,
-    signature: "",
+    useDefaultSignature: false,
+    signature: buildDefaultChannelFollowSignature(name, normalizedChatId),
     signaturePosition: "end",
     mediaPosition: "top",
     boldFirstLine: true,
@@ -1155,6 +1369,7 @@ export function createDefaultStudioConfig(): StudioConfig {
           { id: "c-15", label: "🏷 گروه‌ها و کلیدواژه", callback: "chcfg:groups", row: 8, enabled: true },
           { id: "c-16", label: "📰 تیتر بولد خط اول", callback: "chcfg:headline", row: 8, enabled: true },
           { id: "c-17", label: "📱 شبکه‌های اجتماعی", callback: "chcfg:social", row: 9, enabled: true },
+          { id: "c-18", label: "⭐ کانال پیش‌فرض", callback: "chcfg:toggle_default", row: 9, enabled: true },
           {
             id: "c-back",
             label: "🔙 بازگشت به منوی اصلی",
@@ -1475,6 +1690,7 @@ export function applyDefaultButtonIcons(
       const hasGroups = mappedButtons.some((b) => b.callback === "chcfg:groups");
       const hasHeadline = mappedButtons.some((b) => b.callback === "chcfg:headline");
       const hasSocial = mappedButtons.some((b) => b.callback === "chcfg:social");
+      const hasToggleDefault = mappedButtons.some((b) => b.callback === "chcfg:toggle_default");
       const backBtn = mappedButtons.find((b) => b.callback === "menu:home");
       if (!hasDelivery) {
         mappedButtons.push({
@@ -1517,6 +1733,15 @@ export function applyDefaultButtonIcons(
           id: "c-17",
           label: "📱 شبکه‌های اجتماعی",
           callback: "chcfg:social",
+          row: 9,
+          enabled: true,
+        });
+      }
+      if (!hasToggleDefault) {
+        mappedButtons.push({
+          id: "c-18",
+          label: "⭐ کانال پیش‌فرض",
+          callback: "chcfg:toggle_default",
           row: 9,
           enabled: true,
         });
@@ -1591,8 +1816,20 @@ export function safeExternalUrl(raw: string): string | null {
   }
 }
 
+export function normalizeTelegramChatIdInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const tgUrlMatch = /^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/([a-zA-Z0-9_]{5,32})(?:\/.*|\?.*)?$/i.exec(
+    trimmed
+  );
+  if (tgUrlMatch) {
+    return `@${tgUrlMatch[1]}`.slice(0, 64);
+  }
+  return trimmed.slice(0, 64);
+}
+
 export function isValidTelegramChatId(raw: string): boolean {
-  const value = raw.trim();
+  const value = normalizeTelegramChatIdInput(raw);
   return /^@[a-zA-Z0-9_]{5,32}$/.test(value) || /^-?\d{5,20}$/.test(value);
 }
 
@@ -1752,17 +1989,33 @@ export function matchTopicRouting(options: {
         };
       }
       if (binding.targetType === "channel") {
+        const targetIds = new Set<string>();
+        if (Array.isArray(binding.targetChannelIds)) {
+          for (const cidVal of binding.targetChannelIds) {
+            if (typeof cidVal === "string" && cidVal.trim()) {
+              targetIds.add(cidVal.trim());
+            }
+          }
+        }
+        if (binding.targetChannelId && binding.targetChannelId.trim()) {
+          targetIds.add(binding.targetChannelId.trim());
+        }
         const targetGroupKey = normalizePersianChars(binding.groupName || "").trim().toLowerCase();
-        const directChannel = channels.find(
-          (ch) =>
-            (binding.targetChannelId && ch.id === binding.targetChannelId) ||
-            normalizePersianChars(ch.name).trim().toLowerCase() === targetGroupKey ||
-            ch.chatId.trim().toLowerCase() === targetGroupKey
-        );
+        const directChannels =
+          targetIds.size > 0
+            ? channels.filter((ch) => targetIds.has(ch.id))
+            : channels.filter(
+                (ch) =>
+                  normalizePersianChars(ch.name).trim().toLowerCase() === targetGroupKey ||
+                  ch.chatId.trim().toLowerCase() === targetGroupKey
+              );
         return {
           source: "forum_topic",
-          matchedGroups: [directChannel?.name || binding.groupName],
-          channels: directChannel ? [directChannel] : [],
+          matchedGroups:
+            directChannels.length > 0
+              ? directChannels.map((c) => c.name)
+              : [binding.groupName],
+          channels: directChannels,
           matchedKeywords: [],
           forumBinding: binding,
           cleanedText: rawText,

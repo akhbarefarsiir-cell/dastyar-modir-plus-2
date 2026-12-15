@@ -485,10 +485,26 @@ function sanitizeForumBindings(list: unknown): ForumTopicBinding[] {
     seen.add(key);
     const targetType: ForumTopicTargetType =
       item.targetType === "channel" || item.targetType === "reports" ? item.targetType : "group";
-    const targetChannelId =
+    const targetChannelIds: string[] = [];
+    if (Array.isArray(item.targetChannelIds)) {
+      for (const cidVal of item.targetChannelIds) {
+        if (typeof cidVal === "string" && cidVal.trim()) {
+          const clean = cidVal.trim().slice(0, 128);
+          if (!targetChannelIds.includes(clean)) {
+            targetChannelIds.push(clean);
+            if (targetChannelIds.length >= 30) break;
+          }
+        }
+      }
+    }
+    const legacyId =
       typeof item.targetChannelId === "string" && item.targetChannelId.trim()
         ? item.targetChannelId.trim().slice(0, 128)
         : undefined;
+    if (legacyId && !targetChannelIds.includes(legacyId)) {
+      targetChannelIds.unshift(legacyId);
+    }
+    const targetChannelId = targetChannelIds[0];
     out.push({
       id:
         typeof item.id === "string" && item.id.trim()
@@ -507,6 +523,7 @@ function sanitizeForumBindings(list: unknown): ForumTopicBinding[] {
       groupName,
       targetType,
       ...(targetChannelId ? { targetChannelId } : {}),
+      ...(targetChannelIds.length > 0 ? { targetChannelIds } : {}),
     });
     if (out.length >= 80) break;
   }
@@ -1750,7 +1767,21 @@ export async function testSocialConnection(options: {
 // Automated Reports Topic Notifier + Group Forum Topics Auto-Builder
 // ---------------------------------------------------------------------------
 const reportNotifyCooldowns = new Map<string, number>();
-const REPORT_COOLDOWN_MS = 5 * 60 * 1000;
+const REPORT_ERROR_COOLDOWN_MS = 2 * 60 * 1000;
+const REPORT_ACTIVITY_COOLDOWN_MS = 3_000;
+
+export type ReportNotifyCategory =
+  | "activity"
+  | "routing"
+  | "channel"
+  | "forum"
+  | "publish"
+  | "relay"
+  | "polling"
+  | "scheduler"
+  | "runtime";
+
+export type ReportNotifyLevel = "info" | "warn" | "error";
 
 export interface ReportNotifyResult {
   targets: number;
@@ -1759,12 +1790,19 @@ export interface ReportNotifyResult {
 }
 
 export async function notifyReportsTopics(options: {
-  category: "publish" | "relay" | "polling" | "scheduler" | "runtime";
+  category: ReportNotifyCategory;
   title: string;
   detail: string;
+  level?: ReportNotifyLevel;
   bypassCooldown?: boolean;
 }): Promise<ReportNotifyResult> {
   const { category, title, detail, bypassCooldown = false } = options;
+  const level: ReportNotifyLevel =
+    options.level ??
+    (category === "activity" || category === "routing" || category === "channel" || category === "forum"
+      ? "info"
+      : "error");
+
   const reportBindings = getForumTopicBindings().filter((b) => b.targetType === "reports");
   if (reportBindings.length === 0) {
     return {
@@ -1781,15 +1819,16 @@ export async function notifyReportsTopics(options: {
     };
   }
 
-  const dedupeKey = `${category}:${title}:${detail.slice(0, 80)}`;
+  const dedupeKey = `${level}:${category}:${title}:${detail.slice(0, 80)}`;
   const now = Date.now();
   if (!bypassCooldown) {
+    const cooldownMs = level === "info" ? REPORT_ACTIVITY_COOLDOWN_MS : REPORT_ERROR_COOLDOWN_MS;
     const lastAt = reportNotifyCooldowns.get(dedupeKey) ?? 0;
-    if (now - lastAt < REPORT_COOLDOWN_MS) {
+    if (now - lastAt < cooldownMs) {
       return { targets: reportBindings.length, sentCount: 0, errors: [] };
     }
     reportNotifyCooldowns.set(dedupeKey, now);
-    if (reportNotifyCooldowns.size > 120) {
+    if (reportNotifyCooldowns.size > 180) {
       const firstKey = reportNotifyCooldowns.keys().next().value;
       if (firstKey) reportNotifyCooldowns.delete(firstKey);
     }
@@ -1801,10 +1840,18 @@ export async function notifyReportsTopics(options: {
     month: "short",
     day: "numeric",
   });
+  const icon = level === "info" ? "📝" : level === "warn" ? "⚠️" : "🩺";
+  const heading =
+    level === "info"
+      ? "گزارش فعالیت ربات"
+      : level === "warn"
+        ? "هشدار ربات"
+        : "گزارش خطای ربات";
+
   const text = [
-    `🩺 <b>گزارش ربات — ${escapeHtml(title)}</b>`,
+    `${icon} <b>${heading} — ${escapeHtml(title)}</b>`,
     `• بخش: <code>${escapeHtml(category)}</code> · زمان: <b>${escapeHtml(timeStr)}</b>`,
-    `• جزئیات: <code>${escapeHtml(detail.slice(0, 500))}</code>`,
+    `• جزئیات: <code>${escapeHtml(detail.slice(0, 550))}</code>`,
   ].join("\n");
 
   let sentCount = 0;
@@ -1817,7 +1864,7 @@ export async function notifyReportsTopics(options: {
         message_thread_id: b.threadId > 0 ? b.threadId : undefined,
         text,
         parse_mode: "HTML",
-        disable_notification: !bypassCooldown,
+        disable_notification: !bypassCooldown && level === "info",
       },
       8_000
     ).catch((err) => ({
@@ -1853,6 +1900,7 @@ const PRESET_TOPIC_TITLES: Record<string, string> = {
   اقتصادی: "💰 ارسال به کانال‌های اقتصادی",
   فناوری: "💻 ارسال به کانال‌های فناوری",
   فرهنگی: "🎭 ارسال به کانال‌های فرهنگی",
+  بین‌الملل: "🌍 ارسال به کانال‌های بین‌الملل",
 };
 
 const TOPIC_COLORS = [0x6fb9f0, 0xffd67e, 0xcb86db, 0x8eee98, 0xff93b2, 0xfb6f5f];
@@ -1874,8 +1922,9 @@ export interface AutoForumTopicsResult {
 export async function setupGroupForumTopics(options: {
   targetChatId: string | number;
   onlyMissing?: boolean;
+  extraGroups?: string[];
 }): Promise<AutoForumTopicsResult> {
-  const { targetChatId, onlyMissing = true } = options;
+  const { targetChatId, onlyMissing = true, extraGroups = [] } = options;
   if (!settings.telegramBotToken.trim()) {
     return {
       ok: false,
@@ -2014,6 +2063,14 @@ export async function setupGroupForumTopics(options: {
   for (const g of collectChannelGroups(runtimeConfig.channels)) {
     addGroupTopic(g.name);
   }
+  for (const extra of extraGroups) {
+    addGroupTopic(extra);
+  }
+  for (const b of existingBindings) {
+    if ((b.targetType || "group") === "group" && b.groupName) {
+      addGroupTopic(b.groupName);
+    }
+  }
 
   for (const ch of runtimeConfig.channels) {
     desired.push({
@@ -2105,6 +2162,14 @@ export async function setupGroupForumTopics(options: {
 
   runtimeConfig.topicForumBindings = sanitizeForumBindings(nextBindings);
   persistRuntimeConfig();
+
+  void notifyReportsTopics({
+    category: "forum",
+    level: "info",
+    title: "ساخت و به‌روزرسانی خودکار تاپیک‌های گروه",
+    detail: `گروه ${resolvedTitle} (${resolvedChatId}) | ساخته‌شده: ${createdCount} · موجود: ${skippedCount}`,
+    bypassCooldown: true,
+  });
 
   return {
     ok: true,
@@ -2301,6 +2366,7 @@ export async function createSingleForumTopic(options: {
   targetType: ForumTopicTargetType;
   groupName?: string;
   targetChannelId?: string;
+  targetChannelIds?: string[];
 }): Promise<{ ok: boolean; error?: string; binding?: ForumTopicBinding; bindings: ForumTopicBinding[] }> {
   if (!settings.telegramBotToken.trim()) {
     return {
@@ -2332,29 +2398,57 @@ export async function createSingleForumTopic(options: {
   }
 
   let groupName = normalizeTopicGroupName(options.groupName || "");
-  let targetChannelId = options.targetChannelId?.trim() || undefined;
+  const channelIdsSet: string[] = [];
+  if (Array.isArray(options.targetChannelIds)) {
+    for (const cidVal of options.targetChannelIds) {
+      if (typeof cidVal === "string" && cidVal.trim()) {
+        const clean = cidVal.trim().slice(0, 128);
+        if (!channelIdsSet.includes(clean)) channelIdsSet.push(clean);
+      }
+    }
+  }
+  if (options.targetChannelId?.trim()) {
+    const clean = options.targetChannelId.trim().slice(0, 128);
+    if (!channelIdsSet.includes(clean)) channelIdsSet.unshift(clean);
+  }
+
+  let targetChannelIds: string[] | undefined =
+    channelIdsSet.length > 0 ? channelIdsSet.slice(0, 30) : undefined;
+  let targetChannelId: string | undefined = targetChannelIds?.[0];
+
   if (options.targetType === "reports") {
     groupName = "گزارشات ربات";
     targetChannelId = undefined;
+    targetChannelIds = undefined;
   } else if (options.targetType === "channel") {
-    const ch = runtimeConfig.channels.find((c) => c.id === targetChannelId);
-    if (!ch && !groupName) {
+    const matched = runtimeConfig.channels.filter((c) => channelIdsSet.includes(c.id));
+    if (matched.length === 0 && !targetChannelIds?.length && !groupName) {
       return {
         ok: false,
-        error: "کانال مقصد انتخاب‌شده در لیست کانال‌های ربات یافت نشد.",
+        error: "حداقل یک کانال مقصد باید انتخاب شود.",
         bindings: getForumTopicBindings(),
       };
     }
-    if (ch) {
-      groupName = ch.name.slice(0, 40);
-      targetChannelId = ch.id;
+    if (matched.length > 0) {
+      targetChannelIds = matched.map((c) => c.id);
+      targetChannelId = matched[0].id;
+      groupName =
+        matched.length === 1
+          ? matched[0].name.slice(0, 40)
+          : `${matched[0].name.slice(0, 22)} +${matched.length - 1}`.slice(0, 40);
+    } else if (!groupName) {
+      groupName = "کانال مستقیم";
     }
-  } else if (!groupName) {
-    return {
-      ok: false,
-      error: "نام دسته موضوعی باید وارد شود.",
-      bindings: getForumTopicBindings(),
-    };
+  } else {
+    targetChannelId = undefined;
+    targetChannelIds = undefined;
+    if (!groupName) {
+      return {
+        ok: false,
+        error: "نام دسته موضوعی باید وارد شود.",
+        bindings: getForumTopicBindings(),
+      };
+    }
   }
 
   const cleanTitle =
@@ -2393,6 +2487,7 @@ export async function createSingleForumTopic(options: {
     groupName,
     targetType: options.targetType,
     ...(targetChannelId ? { targetChannelId } : {}),
+    ...(targetChannelIds && targetChannelIds.length > 0 ? { targetChannelIds } : {}),
   };
 
   const filtered = getForumTopicBindings().filter(
@@ -2405,7 +2500,7 @@ export async function createSingleForumTopic(options: {
     options.targetType === "reports"
       ? "🩺 <b>تاپیک گزارشات و باگ‌های ربات متصل شد</b>\nخطاها و هشدارهای سیستم اینجا گزارش می‌شوند."
       : options.targetType === "channel"
-        ? `📣 <b>تاپیک ارسال مستقیم به «${escapeHtml(groupName)}» فعال شد</b>\nهر پیام یا رسانه‌ای اینجا ارسال کنید مستقیم به همین کانال منتشر می‌شود.`
+        ? `📣 <b>تاپیک ارسال مستقیم به «${escapeHtml(groupName)}» فعال شد</b>\nهر پیام یا رسانه‌ای اینجا ارسال کنید مستقیم به کانال(های) انتخاب‌شده منتشر می‌شود.`
         : `🏷 <b>تاپیک دسته «${escapeHtml(groupName)}» فعال شد</b>\nهر پیام یا رسانه‌ای اینجا بفرستید به همه کانال‌های عضو این دسته ارسال می‌شود.`;
 
   await callTelegramApi("sendMessage", {
@@ -2428,6 +2523,7 @@ export async function editForumTopicAndBinding(options: {
   targetType: ForumTopicTargetType;
   groupName?: string;
   targetChannelId?: string;
+  targetChannelIds?: string[];
   renameInTelegram?: boolean;
 }): Promise<{
   ok: boolean;
@@ -2441,36 +2537,71 @@ export async function editForumTopicAndBinding(options: {
     ? Math.max(0, Math.floor(Number(options.threadId)))
     : 0;
   let groupName = normalizeTopicGroupName(options.groupName || "");
-  let targetChannelId = options.targetChannelId?.trim() || undefined;
+
+  const channelIdsSet: string[] = [];
+  if (Array.isArray(options.targetChannelIds)) {
+    for (const cidVal of options.targetChannelIds) {
+      if (typeof cidVal === "string" && cidVal.trim()) {
+        const clean = cidVal.trim().slice(0, 128);
+        if (!channelIdsSet.includes(clean)) channelIdsSet.push(clean);
+      }
+    }
+  }
+  if (options.targetChannelId?.trim()) {
+    const clean = options.targetChannelId.trim().slice(0, 128);
+    if (!channelIdsSet.includes(clean)) channelIdsSet.unshift(clean);
+  }
+
+  let targetChannelIds: string[] | undefined =
+    channelIdsSet.length > 0 ? channelIdsSet.slice(0, 30) : undefined;
+  let targetChannelId: string | undefined = targetChannelIds?.[0];
 
   if (options.targetType === "reports") {
     groupName = "گزارشات ربات";
     targetChannelId = undefined;
+    targetChannelIds = undefined;
   } else if (options.targetType === "channel") {
-    const ch = runtimeConfig.channels.find((c) => c.id === targetChannelId);
-    if (!ch && !groupName) {
+    const matched = runtimeConfig.channels.filter((c) => channelIdsSet.includes(c.id));
+    if (matched.length === 0 && !targetChannelIds?.length && !groupName) {
       return {
         ok: false,
-        error: "کانال مقصد انتخاب‌شده در لیست کانال‌های ربات یافت نشد.",
+        error: "حداقل یک کانال مقصد باید انتخاب شود.",
         bindings: getForumTopicBindings(),
       };
     }
-    if (ch) {
-      groupName = ch.name.slice(0, 40);
-      targetChannelId = ch.id;
+    if (matched.length > 0) {
+      targetChannelIds = matched.map((c) => c.id);
+      targetChannelId = matched[0].id;
+      groupName =
+        matched.length === 1
+          ? matched[0].name.slice(0, 40)
+          : `${matched[0].name.slice(0, 22)} +${matched.length - 1}`.slice(0, 40);
+    } else if (!groupName) {
+      groupName = "کانال مستقیم";
     }
-  } else if (!groupName) {
-    return {
-      ok: false,
-      error: "نام دسته موضوعی را وارد کنید.",
-      bindings: getForumTopicBindings(),
-    };
+  } else {
+    targetChannelId = undefined;
+    targetChannelIds = undefined;
+    if (!groupName) {
+      return {
+        ok: false,
+        error: "نام دسته موضوعی را وارد کنید.",
+        bindings: getForumTopicBindings(),
+      };
+    }
   }
 
+  const current = getForumTopicBindings();
+  const previous = current.find((b) => b.id === options.bindingId.trim());
   const cleanTopicTitle = (options.topicTitle.trim() || `تاپیک #${threadId}`).slice(0, 80);
   let warning: string | undefined;
 
-  if (options.renameInTelegram && threadId > 0 && settings.telegramBotToken.trim()) {
+  if (
+    options.renameInTelegram &&
+    threadId > 0 &&
+    settings.telegramBotToken.trim() &&
+    (!previous || previous.topicTitle !== cleanTopicTitle)
+  ) {
     const editRes = await callTelegramApi("editForumTopic", {
       chat_id: cleanChatId,
       message_thread_id: threadId,
@@ -2490,9 +2621,9 @@ export async function editForumTopicAndBinding(options: {
     groupName,
     targetType: options.targetType,
     ...(targetChannelId ? { targetChannelId } : {}),
+    ...(targetChannelIds && targetChannelIds.length > 0 ? { targetChannelIds } : {}),
   };
 
-  const current = getForumTopicBindings();
   const exists = current.some((b) => b.id === updated.id);
   const withoutCollision = current.filter(
     (b) =>
@@ -2506,7 +2637,164 @@ export async function editForumTopicAndBinding(options: {
   runtimeConfig.topicForumBindings = sanitizeForumBindings(nextList);
   persistRuntimeConfig();
 
+  void notifyReportsTopics({
+    category: "forum",
+    level: warning ? "warn" : "info",
+    title: "ویرایش اتصال تاپیک گروه",
+    detail: `${updated.topicTitle} (#${updated.threadId}) -> ${updated.targetType === "reports" ? "گزارشات ربات" : updated.groupName}`,
+  });
+
   return { ok: true, warning, binding: updated, bindings: runtimeConfig.topicForumBindings };
+}
+
+export async function ensureForumTopicForChannel(options: {
+  channelId: string;
+  channelName: string;
+  channelChatId?: string;
+  forumChatIds?: string[];
+}): Promise<{
+  ok: boolean;
+  createdCount: number;
+  skippedCount: number;
+  createdBindings: ForumTopicBinding[];
+  warnings: string[];
+  bindings: ForumTopicBinding[];
+}> {
+  const cleanChannelId = options.channelId.trim();
+  const cleanName = options.channelName.trim() || options.channelChatId?.trim() || "کانال جدید";
+  const cleanChannelChatId = (options.channelChatId || "").trim();
+
+  const existingBindings = getForumTopicBindings();
+  const uniqueForumChatIds: string[] = [];
+  for (const rawCid of options.forumChatIds ?? []) {
+    const clean = String(rawCid || "").trim();
+    if (clean && !uniqueForumChatIds.includes(clean)) uniqueForumChatIds.push(clean);
+  }
+  for (const b of existingBindings) {
+    const clean = String(b.chatId || "").trim();
+    if (clean && !uniqueForumChatIds.includes(clean)) uniqueForumChatIds.push(clean);
+  }
+
+  if (uniqueForumChatIds.length === 0 || !settings.telegramBotToken.trim()) {
+    return {
+      ok: true,
+      createdCount: 0,
+      skippedCount: 0,
+      createdBindings: [],
+      warnings: [],
+      bindings: existingBindings,
+    };
+  }
+
+  let nextBindings = [...existingBindings];
+  let createdCount = 0;
+  let skippedCount = 0;
+  const createdBindings: ForumTopicBinding[] = [];
+  const warnings: string[] = [];
+
+  for (const forumChatId of uniqueForumChatIds) {
+    const already = nextBindings.find(
+      (b) =>
+        String(b.chatId).trim() === forumChatId &&
+        (b.targetType || "group") === "channel" &&
+        (b.targetChannelId === cleanChannelId || (b.targetChannelIds ?? []).includes(cleanChannelId))
+    );
+    if (already) {
+      skippedCount += 1;
+      continue;
+    }
+
+    const chatRes = await callTelegramApi<{
+      id: number;
+      title?: string;
+      is_forum?: boolean;
+    }>("getChat", { chat_id: forumChatId });
+
+    if (!chatRes.ok || !chatRes.result) {
+      warnings.push(`گروه ${forumChatId}: ${chatRes.description || "دسترسی به گروه ممکن نشد."}`);
+      continue;
+    }
+    if (!chatRes.result.is_forum) {
+      warnings.push(`گروه ${chatRes.result.title || forumChatId}: Topics در تلگرام روشن نیست.`);
+      continue;
+    }
+
+    const topicTitle = `📣 ${cleanName.slice(0, 56)}`;
+    const createRes = await callTelegramApi<{ message_thread_id: number; name?: string }>(
+      "createForumTopic",
+      {
+        chat_id: chatRes.result.id,
+        name: topicTitle.slice(0, 128),
+        icon_color: TOPIC_COLORS[nextBindings.length % TOPIC_COLORS.length],
+      }
+    );
+
+    if (!createRes.ok || !createRes.result?.message_thread_id) {
+      const errDesc = createRes.description || "ساخت تاپیک ناموفق بود";
+      warnings.push(`گروه ${chatRes.result.title || forumChatId}: ${errDesc}`);
+      void notifyReportsTopics({
+        category: "forum",
+        level: "warn",
+        title: "عدم موفقیت ساخت خودکار تاپیک برای کانال جدید",
+        detail: `کانال «${cleanName}» در گروه ${chatRes.result.title || forumChatId}: ${errDesc}`,
+      });
+      continue;
+    }
+
+    const resolvedForumChatId = String(chatRes.result.id);
+    const resolvedForumTitle = (chatRes.result.title || resolvedForumChatId).slice(0, 100);
+    const threadId = createRes.result.message_thread_id;
+
+    const binding: ForumTopicBinding = {
+      id: `ft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      chatId: resolvedForumChatId,
+      chatTitle: resolvedForumTitle,
+      threadId,
+      topicTitle: (createRes.result.name || topicTitle).slice(0, 80),
+      groupName: cleanName.slice(0, 40),
+      targetType: "channel",
+      targetChannelId: cleanChannelId,
+      targetChannelIds: [cleanChannelId],
+    };
+
+    nextBindings = nextBindings.filter(
+      (b) => !(String(b.chatId) === resolvedForumChatId && Number(b.threadId || 0) === threadId)
+    );
+    nextBindings.push(binding);
+    createdBindings.push(binding);
+    createdCount += 1;
+
+    await callTelegramApi("sendMessage", {
+      chat_id: chatRes.result.id,
+      message_thread_id: threadId,
+      text: `📣 <b>تاپیک ارسال مستقیم به کانال «${escapeHtml(cleanName)}» خودکار ساخته شد</b>${
+        cleanChannelChatId ? ` (<code>${escapeHtml(cleanChannelChatId)}</code>)` : ""
+      }\n\nهر متن، عکس یا ویدیویی داخل این تاپیک بفرستید، مستقیم به همین کانال منتشر می‌شود.`,
+      parse_mode: "HTML",
+      disable_notification: true,
+    }).catch(() => null);
+  }
+
+  if (createdCount > 0) {
+    runtimeConfig.topicForumBindings = sanitizeForumBindings(nextBindings);
+    persistRuntimeConfig();
+    void notifyReportsTopics({
+      category: "forum",
+      level: "info",
+      title: "ساخت خودکار تاپیک اختصاصی کانال جدید",
+      detail: `کانال «${cleanName}» | ${createdCount} تاپیک در گروه(های) متصل ایجاد و متصل شد.`,
+      bypassCooldown: true,
+    });
+  }
+
+  return {
+    ok: warnings.length === 0 || createdCount > 0,
+    createdCount,
+    skippedCount,
+    createdBindings,
+    warnings,
+    bindings: getForumTopicBindings(),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2665,7 +2953,13 @@ export function createScheduledJob(input: {
       repeatIntervalMinutes = 10_080;
     }
 
-    if (repeatUnit === "daily_time" || repeatUnit === "weekly_time") {
+    const hasClockInput =
+      typeof input.scheduledTime === "string" && /^\d{1,2}:\d{1,2}$/.test(input.scheduledTime.trim());
+    if (
+      repeatUnit === "daily_time" ||
+      repeatUnit === "weekly_time" ||
+      ((repeatUnit === "days" || repeatUnit === "weeks") && hasClockInput)
+    ) {
       const parsedClock = parseClockTime(input.scheduledTime || "09:00");
       scheduledTime = parsedClock
         ? `${String(parsedClock.hour).padStart(2, "0")}:${String(parsedClock.minute).padStart(2, "0")}`
@@ -2737,6 +3031,12 @@ export function createScheduledJob(input: {
     scheduledJobs.length = 120;
   }
   persistScheduledJobs();
+  void notifyReportsTopics({
+    category: "scheduler",
+    level: "info",
+    title: "ثبت پیام در صف زمان‌بندی",
+    detail: `${job.kind === "recurring" ? "تکرارشونده" : "زمان‌دار"} برای ${job.channelNames.join("، ")} | موعد: ${job.nextRunAt}`,
+  });
   const { telegramChatId: _omit, ...summary } = job;
   return { ok: true, job: summary };
 }
@@ -2747,7 +3047,9 @@ export function toggleScheduledJob(id: string, paused?: boolean): ScheduledPubli
   job.paused = typeof paused === "boolean" ? paused : !job.paused;
   if (!job.paused && Date.parse(job.nextRunAt) < Date.now() && (job.repeatIntervalMinutes || job.repeatUnit)) {
     job.nextRunAt =
-      job.repeatUnit === "daily_time" || job.repeatUnit === "weekly_time"
+      job.repeatUnit === "daily_time" ||
+      job.repeatUnit === "weekly_time" ||
+      ((job.repeatUnit === "days" || job.repeatUnit === "weeks") && job.scheduledTime)
         ? new Date(computeNextRecurringRunMs({ ...job, fromMs: Date.now() })).toISOString()
         : new Date(Date.now() + 30_000).toISOString();
   }
@@ -2845,6 +3147,13 @@ async function executeScheduledJob(job: ScheduledJobRecord): Promise<void> {
     job.lastStatus += " (اجرا شد)";
   }
   persistScheduledJobs();
+
+  void notifyReportsTopics({
+    category: "scheduler",
+    level: okCount === targets.length ? "info" : "warn",
+    title: "اجرای صف زمان‌بندی",
+    detail: `کار ${job.id} (${okCount}/${targets.length} کانال موفق) -> ${job.channelNames.join("، ")}`,
+  });
 
   if (job.telegramChatId) {
     await callTelegramApi("sendMessage", {
@@ -3394,7 +3703,7 @@ async function sendRoutingModeMenu(chatId: number, session: TelegramUserSession)
       "<b>گروه‌های تعریف‌شده:</b>",
       groupSummary,
       "",
-      "<i>نکته سریع:</i> با زدن «🪄 ساخت خودکار همه تاپیک‌ها»، ربات تاپیک‌های دسته‌بندی (عمومی، سیاسی، ورزشی، اقتصادی، فناوری، فرهنگی)، تاپیک اختصاصی هر کانال و تاپیک گزارشات را در گروه موضوع‌دار شما می‌سازد.",
+      "<i>نکته سریع:</i> با زدن «🪄 ساخت خودکار همه تاپیک‌ها»، ربات تاپیک‌های دسته‌بندی (عمومی، سیاسی، ورزشی، اقتصادی، فناوری، فرهنگی، بین‌الملل)، تاپیک اختصاصی هر کانال و تاپیک گزارشات را در گروه موضوع‌دار شما می‌سازد.",
     ].join("\n"),
     parse_mode: "HTML",
     reply_markup: { inline_keyboard: rows },
@@ -3687,6 +3996,14 @@ async function executePreviewAndPublishPipeline(options: {
   }
 
   // 3. Report summary
+  const hasAnyError = reportLines.some((l) => l.startsWith("❌") || l.startsWith("⚠️"));
+  void notifyReportsTopics({
+    category: hasAnyError ? "publish" : "activity",
+    level: hasAnyError ? "warn" : "info",
+    title: routingBadge ? `انتشار (${routingBadge})` : "انتشار پیام ربات",
+    detail: `مقصد: ${targets.map((t) => t.name).join("، ")} (${targets.length} کانال)${hasAnyError ? " — دارای خطا یا هشدار در بخشی از ارسال" : ""}`,
+  });
+
   const badgeLine = routingBadge
     ? `🎯 ${escapeHtml(routingBadge)}${targets.length > 1 ? ` · ${targets.length} کانال هم‌زمان` : ""}\n`
     : targets.length > 1
@@ -4490,6 +4807,12 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       };
       runtimeConfig.topicForumBindings = sanitizeForumBindings([...filtered, nextBinding]);
       persistRuntimeConfig();
+      void notifyReportsTopics({
+        category: "forum",
+        level: "info",
+        title: "اتصال سریع تاپیک در گروه",
+        detail: `${chatTitle} / ${rawTopicTitle} (#${targetThreadId}) -> ${summaryTarget}`,
+      });
       await callTelegramApi("sendMessage", {
         chat_id: chatId,
         message_thread_id: targetThreadId > 0 ? targetThreadId : undefined,
@@ -4724,6 +5047,12 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       const found = runtimeConfig.channels.find((c) => c.id === chId);
       if (found) {
         found.isDefault = !found.isDefault;
+        void notifyReportsTopics({
+          category: "channel",
+          level: "info",
+          title: "تغییر وضعیت پیش‌فرض کانال",
+          detail: `${found.name} (${found.chatId}) -> ${found.isDefault ? "پیش‌فرض شد" : "عادی شد"}`,
+        });
       }
       await sendDefaultChannelsMenu(chatId);
       return;
@@ -5216,7 +5545,15 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     ) {
       const ch = getSelectedChannel(session);
       if (!ch) return sendChannelsList(chatId);
-      if (data === "chdel:default") ch.isDefault = !ch.isDefault;
+      if (data === "chdel:default") {
+        ch.isDefault = !ch.isDefault;
+        void notifyReportsTopics({
+          category: "channel",
+          level: "info",
+          title: "تغییر کانال پیش‌فرض",
+          detail: `${ch.name} (${ch.chatId}) -> ${ch.isDefault ? "پیش‌فرض شد" : "از پیش‌فرض خارج شد"}`,
+        });
+      }
       if (data === "chdel:silent") ch.silentMode = !ch.silentMode;
       if (data === "chdel:preview") ch.disableWebPagePreview = !ch.disableWebPagePreview;
       if (data === "chdel:mediapos") {
@@ -5231,6 +5568,12 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       if (!ch) return sendChannelsList(chatId);
       runtimeConfig.channels = runtimeConfig.channels.filter((item) => item.id !== ch.id);
       session.selectedChannelId = runtimeConfig.channels[0]?.id ?? null;
+      void notifyReportsTopics({
+        category: "channel",
+        level: "warn",
+        title: "حذف کانال از ربات",
+        detail: `${ch.name} (${ch.chatId}) حذف شد.`,
+      });
       await sendChannelsList(chatId);
       return;
     }
@@ -5248,6 +5591,24 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
           inline_keyboard: [[{ text: "🔙 بازگشت به کانال", callback_data: `ch:open:${ch.id.slice(0, 48)}` }]],
         },
       });
+      return;
+    }
+
+    if (data === "chcfg:toggle_default") {
+      const ch = getSelectedChannel(session);
+      if (!ch) return sendChannelsList(chatId);
+      ch.isDefault = !ch.isDefault;
+      void notifyReportsTopics({
+        category: "channel",
+        level: "info",
+        title: "تغییر وضعیت پیش‌فرض کانال",
+        detail: `${ch.name} (${ch.chatId}) -> ${ch.isDefault ? "پیش‌فرض شد ⭐" : "عادی شد"}`,
+      });
+      await sendScreen(
+        chatId,
+        "channel_menu",
+        `⭐ وضعیت پیش‌فرض کانال <b>${escapeHtml(ch.name)}</b>: <b>${ch.isDefault ? "پیش‌فرض فعال شد" : "به حالت عادی برگشت"}</b>.\n\n${formatChannelCardHeader(ch)}`
+      );
       return;
     }
 
@@ -5949,6 +6310,12 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       const now = Date.now();
       if (now - (unboundTopicPromptCooldowns.get(authWarnKey) ?? 0) > 180_000) {
         unboundTopicPromptCooldowns.set(authWarnKey, now);
+        void notifyReportsTopics({
+          category: "forum",
+          level: "warn",
+          title: "ارسال غیرمجاز در تاپیک گروه",
+          detail: `کاربر ${username} (${userId}) در گروه ${chatId} تاپیک #${threadId} مجوز انتشار نداشت.`,
+        });
         await callTelegramApi("sendMessage", {
           chat_id: chatId,
           message_thread_id: threadId > 0 ? threadId : undefined,
@@ -5961,6 +6328,12 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       return;
     }
     if (forumMatch.channels.length === 0) {
+      void notifyReportsTopics({
+        category: "forum",
+        level: "warn",
+        title: "تاپیک متصل اما بدون کانال مقصد",
+        detail: `گروه ${chatId} تاپیک #${threadId} (${forumMatch.forumBinding?.topicTitle || ""}) مقصد فعالی ندارد.`,
+      });
       await callTelegramApi("sendMessage", {
         chat_id: chatId,
         message_thread_id: threadId > 0 ? threadId : undefined,
@@ -6011,6 +6384,12 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
   if (/^\/start(?:@\w+)?(?:\s|$)/i.test(text)) {
     session.pendingAction = null;
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/start" });
+    void notifyReportsTopics({
+      category: "activity",
+      level: "info",
+      title: "شروع تعامل با ربات (/start)",
+      detail: `کاربر: ${username} (${userId})`,
+    });
     const missing = await checkForceSubscription(userId);
     if (missing.length > 0) {
       session.screen = "force_sub";
@@ -6182,12 +6561,24 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     session.pendingAction = null;
     recordRuntimeEvent({ telegramUserId: userId, username, kind: "command", summary: "/admin" });
     if (!isAuthorizedTelegramAdmin(userId)) {
+      void notifyReportsTopics({
+        category: "runtime",
+        level: "warn",
+        title: "تلاش غیرمجاز برای باز کردن /admin",
+        detail: `کاربر ${username} (${userId})`,
+      });
       await callTelegramApi("sendMessage", {
         chat_id: chatId,
         text: "⛔ دسترسی به پنل مدیریت پلتفرم فقط برای مدیر کل مجاز است.",
       });
       return;
     }
+    void notifyReportsTopics({
+      category: "activity",
+      level: "info",
+      title: "ورود مدیر به پنل /admin",
+      detail: `مدیر ${username} (${userId})`,
+    });
     session.screen = "platform_admin";
     await sendScreen(chatId, "platform_admin");
     return;
@@ -6201,6 +6592,12 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     if (action.type === "add_channel") {
       const candidate = text.trim();
       if (!isValidTelegramChatId(candidate)) {
+        void notifyReportsTopics({
+          category: "channel",
+          level: "warn",
+          title: "فرمت نامعتبر در افزودن کانال",
+          detail: `کاربر ${username}: ${candidate}`,
+        });
         await callTelegramApi("sendMessage", {
           chat_id: chatId,
           text: "⚠️ فرمت شناسه کانال معتبر نیست. مثال: <code>@mychannel</code> یا <code>-1001234567890</code>",
@@ -6213,6 +6610,12 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
         { chat_id: candidate }
       );
       if (!chatRes.ok || !chatRes.result) {
+        void notifyReportsTopics({
+          category: "channel",
+          level: "warn",
+          title: "خطا در تایید و افزودن کانال از ربات",
+          detail: `${candidate} -> ${chatRes.description || "عضویت یا ادمین تایید نشد"}`,
+        });
         await callTelegramApi("sendMessage", {
           chat_id: chatId,
           text: `❌ کانال یافت نشد یا ربات در آن عضو نیست (${escapeHtml(chatRes.description || "خطا")}). ابتدا ربات را در کانال ادمین کنید.`,
@@ -6230,13 +6633,33 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       );
       runtimeConfig.channels.push(created);
       session.selectedChannelId = created.id;
+      const topicSync = await ensureForumTopicForChannel({
+        channelId: created.id,
+        channelName: title,
+        channelChatId: created.chatId,
+      });
       recordRuntimeEvent({
         telegramUserId: userId,
         username,
         kind: "message",
         summary: `افزودن کانال: ${title}`,
       });
-      await sendScreen(chatId, "channel_menu", `✅ کانال <b>${escapeHtml(title)}</b> با موفقیت اضافه شد!\n\n${formatChannelCardHeader(created)}`);
+      void notifyReportsTopics({
+        category: "channel",
+        level: "info",
+        title: "افزودن کانال جدید از ربات",
+        detail: `${title} (${created.chatId}) توسط ${username}${topicSync.createdCount > 0 ? ` | +${topicSync.createdCount} تاپیک مستقیم ساخته شد` : ""}`,
+        bypassCooldown: true,
+      });
+      const topicNote =
+        topicSync.createdCount > 0
+          ? `\n🪄 <b>${topicSync.createdCount} تاپیک ارسال مستقیم</b> در گروه(های) موضوع‌دار شما برای این کانال ساخته و متصل شد.`
+          : "";
+      await sendScreen(
+        chatId,
+        "channel_menu",
+        `✅ کانال <b>${escapeHtml(title)}</b> با موفقیت اضافه شد!${topicNote}\n\n${formatChannelCardHeader(created)}`
+      );
       return;
     }
 

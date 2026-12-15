@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   orderBy,
@@ -16,8 +17,11 @@ import {
 } from "firebase/firestore";
 import {
   applyDefaultButtonIcons,
+  buildDefaultChannelFollowSignature,
   createDefaultStudioConfig,
+  isValidWatermarkImageUrl,
   normalizeRoutingKeywordList,
+  normalizeTelegramChatIdInput,
   normalizeTopicGroupList,
   SCREEN_ORDER,
   type ChannelConfig,
@@ -42,6 +46,7 @@ import {
   SUPER_ADMIN_PHONE_E164,
 } from "../shared/studio";
 import {
+  auth,
   db,
   handleFirestoreError,
   OperationType,
@@ -210,6 +215,27 @@ function makeDocId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, "");
 }
 
+export function formatFirestoreErrorMessage(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  let detail = raw;
+  try {
+    const parsed = JSON.parse(raw) as { error?: string };
+    if (parsed && typeof parsed.error === "string" && parsed.error) {
+      detail = parsed.error;
+    }
+  } catch {
+    // Plain error message
+  }
+  const lower = detail.toLowerCase();
+  if (lower.includes("permission-denied") || lower.includes("missing or insufficient permissions")) {
+    return `${fallback} (دسترسی یا اعتبارسنجی قوانین Firestore رد شد؛ لطفاً صفحه را نوسازی کنید یا ورود خود را بررسی نمایید.)`;
+  }
+  if (lower.includes("unavailable") || lower.includes("offline")) {
+    return `${fallback} (ارتباط با پایگاه‌داده برقرار نیست؛ اینترنت یا فیلترشکن را بررسی کنید.)`;
+  }
+  return detail ? `${fallback}: ${detail.slice(0, 140)}` : fallback;
+}
+
 function sanitizeForumBindingsInput(raw: unknown): ForumTopicBinding[] {
   if (!Array.isArray(raw)) return [];
   const out: ForumTopicBinding[] = [];
@@ -226,10 +252,26 @@ function sanitizeForumBindingsInput(raw: unknown): ForumTopicBinding[] {
     seen.add(key);
     const targetType: ForumTopicTargetType =
       rec.targetType === "channel" || rec.targetType === "reports" ? rec.targetType : "group";
-    const targetChannelId =
+    const targetChannelIds: string[] = [];
+    if (Array.isArray(rec.targetChannelIds)) {
+      for (const cidVal of rec.targetChannelIds) {
+        if (typeof cidVal === "string" && cidVal.trim()) {
+          const clean = cidVal.trim().slice(0, 128);
+          if (!targetChannelIds.includes(clean)) {
+            targetChannelIds.push(clean);
+            if (targetChannelIds.length >= 30) break;
+          }
+        }
+      }
+    }
+    const legacyId =
       typeof rec.targetChannelId === "string" && rec.targetChannelId.trim()
         ? rec.targetChannelId.trim().slice(0, 128)
         : undefined;
+    if (legacyId && !targetChannelIds.includes(legacyId)) {
+      targetChannelIds.unshift(legacyId);
+    }
+    const targetChannelId = targetChannelIds[0];
     out.push({
       id: typeof rec.id === "string" && rec.id ? rec.id.slice(0, 48) : makeDocId("ft"),
       chatId,
@@ -239,6 +281,7 @@ function sanitizeForumBindingsInput(raw: unknown): ForumTopicBinding[] {
       groupName,
       targetType,
       ...(targetChannelId ? { targetChannelId } : {}),
+      ...(targetChannelIds.length > 0 ? { targetChannelIds } : {}),
     });
     if (out.length >= 80) break;
   }
@@ -392,28 +435,90 @@ export async function updateWorkspaceDoc(
   >
 ): Promise<void> {
   const path = `workspaces/${workspaceId}`;
+  const ref = doc(db, "workspaces", workspaceId);
+  const mutablePatch = {
+    ...(patch.name !== undefined ? { name: patch.name.trim().slice(0, 100) || "فضای کاری" } : {}),
+    ...(patch.defaultSignature !== undefined
+      ? { defaultSignature: patch.defaultSignature.slice(0, 600) }
+      : {}),
+    ...(patch.supportUsername !== undefined
+      ? { supportUsername: patch.supportUsername.replace(/^@/, "").slice(0, 64) }
+      : {}),
+    ...(patch.announcementUsername !== undefined
+      ? { announcementUsername: patch.announcementUsername.replace(/^@/, "").slice(0, 64) }
+      : {}),
+    ...(patch.language !== undefined ? { language: patch.language } : {}),
+    ...(patch.modules !== undefined ? { modules: patch.modules } : {}),
+    ...(patch.socialModules !== undefined ? { socialModules: patch.socialModules } : {}),
+    ...(patch.topicForumBindings !== undefined
+      ? { topicForumBindings: sanitizeForumBindingsInput(patch.topicForumBindings) }
+      : {}),
+  };
   try {
-    await updateDoc(doc(db, "workspaces", workspaceId), {
-      ...(patch.name !== undefined ? { name: patch.name.trim().slice(0, 100) || "فضای کاری" } : {}),
-      ...(patch.defaultSignature !== undefined
-        ? { defaultSignature: patch.defaultSignature.slice(0, 600) }
-        : {}),
-      ...(patch.supportUsername !== undefined
-        ? { supportUsername: patch.supportUsername.replace(/^@/, "").slice(0, 64) }
-        : {}),
-      ...(patch.announcementUsername !== undefined
-        ? { announcementUsername: patch.announcementUsername.replace(/^@/, "").slice(0, 64) }
-        : {}),
-      ...(patch.language !== undefined ? { language: patch.language } : {}),
-      ...(patch.modules !== undefined ? { modules: patch.modules } : {}),
-      ...(patch.socialModules !== undefined ? { socialModules: patch.socialModules } : {}),
-      ...(patch.topicForumBindings !== undefined
-        ? { topicForumBindings: sanitizeForumBindingsInput(patch.topicForumBindings) }
-        : {}),
+    await updateDoc(ref, {
+      ...mutablePatch,
       updatedAt: serverTimestamp(),
     });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  } catch {
+    // Fallback: heal legacy workspace documents missing required fields or containing stale keys
+    try {
+      const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
+      const existingData = snap.exists() ? (snap.data() as Record<string, unknown>) : {};
+      const defaults = createDefaultStudioConfig();
+      const existingOwnerId =
+        typeof existingData.ownerId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(existingData.ownerId)
+          ? existingData.ownerId
+          : auth.currentUser?.uid || "";
+      const existingCreatedAt = existingData.createdAt;
+      const hasValidCreatedAt =
+        Boolean(existingCreatedAt) &&
+        typeof (existingCreatedAt as { toMillis?: unknown }).toMillis === "function";
+
+      const rawModules = (existingData.modules as Record<string, unknown> | undefined) ?? {};
+      const baseModules = {
+        rubika: Boolean(rawModules.rubika ?? defaults.modules.rubika),
+        bale: Boolean(rawModules.bale ?? defaults.modules.bale),
+        eitaa: Boolean(rawModules.eitaa ?? defaults.modules.eitaa),
+        soroush: Boolean(rawModules.soroush ?? defaults.modules.soroush),
+        igap: Boolean(rawModules.igap ?? defaults.modules.igap),
+        transfer_bots: Boolean(rawModules.transfer_bots ?? defaults.modules.transfer_bots),
+      };
+      const rawSocial = (existingData.socialModules as Record<string, unknown> | undefined) ?? {};
+      const baseSocial = {
+        instagram: Boolean(rawSocial.instagram ?? true),
+        youtube: Boolean(rawSocial.youtube ?? true),
+        aparat: Boolean(rawSocial.aparat ?? true),
+        tiktok: Boolean(rawSocial.tiktok ?? true),
+        twitter: Boolean(rawSocial.twitter ?? true),
+        virasty: Boolean(rawSocial.virasty ?? true),
+      };
+
+      const rawLang = existingData.language;
+      const safeLang: "fa" | "ar" | "en" =
+        rawLang === "ar" || rawLang === "en" ? rawLang : "fa";
+      const safeStatus: "ACTIVE" | "SUSPENDED" =
+        existingData.status === "SUSPENDED" ? "SUSPENDED" : "ACTIVE";
+
+      await setDoc(ref, {
+        ownerId: existingOwnerId,
+        name: String(existingData.name || "فضای کاری من").trim().slice(0, 100) || "فضای کاری من",
+        defaultSignature: String(existingData.defaultSignature ?? defaults.defaultChannelSignature).slice(0, 600),
+        supportUsername: String(existingData.supportUsername ?? defaults.supportUsername).replace(/^@/, "").slice(0, 64),
+        announcementUsername: String(existingData.announcementUsername ?? defaults.announcementChannelUsername)
+          .replace(/^@/, "")
+          .slice(0, 64),
+        language: safeLang,
+        status: safeStatus,
+        modules: baseModules,
+        socialModules: baseSocial,
+        topicForumBindings: sanitizeForumBindingsInput(existingData.topicForumBindings),
+        ...mutablePatch,
+        createdAt: hasValidCreatedAt ? existingCreatedAt : serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
   }
 }
 
@@ -526,8 +631,9 @@ export async function createWorkspaceChannel(
   const id = makeDocId("ch");
   const path = `workspaces/${workspaceId}/channels/${id}`;
   const cleanName = input.name.trim().slice(0, 100);
-  const cleanChatId = input.chatId.trim().slice(0, 64);
+  const cleanChatId = normalizeTelegramChatIdInput(input.chatId);
   const cleanVerified = (input.verifiedTitle || "").trim().slice(0, 140);
+  const defaultFollowSignature = buildDefaultChannelFollowSignature(cleanName, cleanChatId);
   const payload = {
     workspaceId,
     ownerId,
@@ -537,8 +643,8 @@ export async function createWorkspaceChannel(
     topicGroups: [] as string[],
     routingKeywords: [] as string[],
     queueMode: "IMMEDIATE" as QueueMode,
-    useDefaultSignature: true,
-    signature: "",
+    useDefaultSignature: false,
+    signature: defaultFollowSignature,
     signaturePosition: "end" as const,
     mediaPosition: "top" as const,
     boldFirstLine: true,
@@ -581,75 +687,190 @@ export async function createWorkspaceChannel(
   }
 }
 
+function buildMutableChannelFields(channel: ChannelConfig & { verifiedTitle?: string }) {
+  const sr = channel.socialRelays;
+  const rawImageUrl =
+    typeof channel.watermark?.imageDataUrl === "string"
+      ? channel.watermark.imageDataUrl.trim()
+      : "";
+  const safeWatermarkImageUrl =
+    rawImageUrl && rawImageUrl.length <= 80_000 && isValidWatermarkImageUrl(rawImageUrl)
+      ? rawImageUrl
+      : "";
+  const safeOpacity = Number.isFinite(Number(channel.watermark?.opacity))
+    ? Math.max(20, Math.min(100, Math.round(Number(channel.watermark.opacity))))
+    : 75;
+  const safeSize = Number.isFinite(Number(channel.watermark?.size ?? 100))
+    ? Math.max(50, Math.min(200, Math.round(Number(channel.watermark?.size ?? 100))))
+    : 100;
+  const safeQueueMode: QueueMode =
+    channel.queueMode === "SCHEDULED" ||
+    channel.queueMode === "RECURRING" ||
+    channel.queueMode === "DRAFT"
+      ? channel.queueMode
+      : "IMMEDIATE";
+  const safeFontPreset: ChannelFontPreset =
+    channel.fontPreset === "vazirmatn_bold" ||
+    channel.fontPreset === "vazirmatn_medium" ||
+    channel.fontPreset === "mono"
+      ? channel.fontPreset
+      : "default";
+  const safeWatermarkPos: WatermarkPosition =
+    channel.watermark?.position === "bottom-right" ||
+    channel.watermark?.position === "bottom-left" ||
+    channel.watermark?.position === "top-right" ||
+    channel.watermark?.position === "top-left" ||
+    channel.watermark?.position === "center" ||
+    channel.watermark?.position === "random"
+      ? channel.watermark.position
+      : "bottom-left";
+  const safeChatId = normalizeTelegramChatIdInput(channel.chatId || "");
+
+  return {
+    name: channel.name.trim().slice(0, 100) || "کانال",
+    chatId: safeChatId,
+    isDefault: Boolean(channel.isDefault),
+    topicGroups: normalizeTopicGroupList(channel.topicGroups),
+    routingKeywords: normalizeRoutingKeywordList(channel.routingKeywords),
+    queueMode: safeQueueMode,
+    useDefaultSignature: Boolean(channel.useDefaultSignature),
+    signature: (channel.signature || "").slice(0, 600),
+    signaturePosition:
+      channel.signaturePosition === "start" || channel.signaturePosition === "middle"
+        ? channel.signaturePosition
+        : ("end" as const),
+    mediaPosition: channel.mediaPosition === "bottom" ? ("bottom" as const) : ("top" as const),
+    boldFirstLine: channel.boldFirstLine !== false,
+    verifiedTitle: (channel.verifiedTitle || "").slice(0, 140),
+    generalCleanup: Boolean(channel.cleanup?.generalBundle ?? true),
+    removeTelegramIds: ruleToScope(channel.cleanup?.rules?.telegramIds),
+    removeHashtags: ruleToScope(channel.cleanup?.rules?.hashtags),
+    removeInternalLinks: ruleToScope(channel.cleanup?.rules?.internalLinks),
+    removeExternalLinks: ruleToScope(channel.cleanup?.rules?.externalLinks),
+    removeInternalHyperlinks: ruleToScope(channel.cleanup?.rules?.internalHyperlinks),
+    removeExternalHyperlinks: ruleToScope(channel.cleanup?.rules?.externalHyperlinks),
+    customRules: (channel.cleanup?.customRules ?? []).slice(0, 20).map((r) => ({
+      id: (r.id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || makeDocId("cr"),
+      label: (r.label || "").trim().slice(0, 60),
+      pattern: (r.pattern || "").trim().slice(0, 160),
+      isRegex: Boolean(r.isRegex),
+      scope: r.scope === "match" ? ("match" as const) : ("line" as const),
+      enabled: Boolean(r.enabled),
+    })),
+    watermarkEnabled: Boolean(channel.watermark?.enabled),
+    watermarkMode: channel.watermark?.mode === "image" ? ("image" as const) : ("text" as const),
+    watermarkText: (channel.watermark?.text || "").slice(0, 80),
+    watermarkImageUrl: safeWatermarkImageUrl,
+    watermarkPosition: safeWatermarkPos,
+    watermarkOpacity: safeOpacity,
+    watermarkSize: safeSize,
+    fontPreset: safeFontPreset,
+    silentMode: Boolean(channel.silentMode),
+    disableWebPagePreview: Boolean(channel.disableWebPagePreview),
+    relays: {
+      rubika: channel.relays?.rubika?.enabled ? channel.relays.rubika.target.trim().slice(0, 100) : "",
+      bale: channel.relays?.bale?.enabled ? channel.relays.bale.target.trim().slice(0, 100) : "",
+      eitaa: channel.relays?.eitaa?.enabled ? channel.relays.eitaa.target.trim().slice(0, 100) : "",
+      soroush: channel.relays?.soroush?.enabled ? channel.relays.soroush.target.trim().slice(0, 100) : "",
+      igap: channel.relays?.igap?.enabled ? channel.relays.igap.target.trim().slice(0, 100) : "",
+    },
+    socialRelays: {
+      instagram: sr?.instagram?.enabled ? sr.instagram.target.trim().slice(0, 160) : "",
+      youtube: sr?.youtube?.enabled ? sr.youtube.target.trim().slice(0, 160) : "",
+      aparat: sr?.aparat?.enabled ? sr.aparat.target.trim().slice(0, 160) : "",
+      tiktok: sr?.tiktok?.enabled ? sr.tiktok.target.trim().slice(0, 160) : "",
+      twitter: sr?.twitter?.enabled ? sr.twitter.target.trim().slice(0, 160) : "",
+      virasty: sr?.virasty?.enabled ? sr.virasty.target.trim().slice(0, 160) : "",
+    },
+  };
+}
+
 export async function saveWorkspaceChannel(
   workspaceId: string,
   channel: ChannelConfig & { verifiedTitle?: string }
 ): Promise<void> {
   const path = `workspaces/${workspaceId}/channels/${channel.id}`;
-  const sr = channel.socialRelays;
+  const ref = doc(db, "workspaces", workspaceId, "channels", channel.id);
+  const fields = buildMutableChannelFields(channel);
   try {
-    await updateDoc(doc(db, "workspaces", workspaceId, "channels", channel.id), {
-      name: channel.name.trim().slice(0, 100) || "کانال",
-      chatId: channel.chatId.trim().slice(0, 64),
-      isDefault: channel.isDefault,
-      topicGroups: normalizeTopicGroupList(channel.topicGroups),
-      routingKeywords: normalizeRoutingKeywordList(channel.routingKeywords),
-      queueMode: channel.queueMode,
-      useDefaultSignature: channel.useDefaultSignature,
-      signature: channel.signature.slice(0, 600),
-      signaturePosition: channel.signaturePosition || "end",
-      mediaPosition: channel.mediaPosition || "top",
-      boldFirstLine: channel.boldFirstLine !== false,
-      verifiedTitle: (channel.verifiedTitle || "").slice(0, 140),
-      generalCleanup: channel.cleanup.generalBundle,
-      removeTelegramIds: ruleToScope(channel.cleanup.rules.telegramIds),
-      removeHashtags: ruleToScope(channel.cleanup.rules.hashtags),
-      removeInternalLinks: ruleToScope(channel.cleanup.rules.internalLinks),
-      removeExternalLinks: ruleToScope(channel.cleanup.rules.externalLinks),
-      removeInternalHyperlinks: ruleToScope(channel.cleanup.rules.internalHyperlinks),
-      removeExternalHyperlinks: ruleToScope(channel.cleanup.rules.externalHyperlinks),
-      customRules: channel.cleanup.customRules.slice(0, 20).map((r) => ({
-        id: r.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48) || makeDocId("cr"),
-        label: r.label.trim().slice(0, 60),
-        pattern: r.pattern.trim().slice(0, 160),
-        isRegex: Boolean(r.isRegex),
-        scope: r.scope === "match" ? "match" : "line",
-        enabled: Boolean(r.enabled),
-      })),
-      watermarkEnabled: channel.watermark.enabled,
-      watermarkMode: channel.watermark.mode === "image" ? "image" : "text",
-      watermarkText: channel.watermark.text.slice(0, 80),
-      watermarkImageUrl:
-        typeof channel.watermark.imageDataUrl === "string" &&
-        channel.watermark.imageDataUrl.trim().length <= 80_000
-          ? channel.watermark.imageDataUrl.trim()
-          : "",
-      watermarkPosition: channel.watermark.position,
-      watermarkOpacity: Math.max(20, Math.min(100, Math.round(channel.watermark.opacity))),
-      watermarkSize: Math.max(50, Math.min(200, Math.round(channel.watermark.size ?? 100))),
-      fontPreset: channel.fontPreset || "default",
-      silentMode: Boolean(channel.silentMode),
-      disableWebPagePreview: Boolean(channel.disableWebPagePreview),
-      relays: {
-        rubika: channel.relays.rubika.enabled ? channel.relays.rubika.target.trim().slice(0, 100) : "",
-        bale: channel.relays.bale.enabled ? channel.relays.bale.target.trim().slice(0, 100) : "",
-        eitaa: channel.relays.eitaa.enabled ? channel.relays.eitaa.target.trim().slice(0, 100) : "",
-        soroush: channel.relays.soroush.enabled ? channel.relays.soroush.target.trim().slice(0, 100) : "",
-        igap: channel.relays.igap.enabled ? channel.relays.igap.target.trim().slice(0, 100) : "",
-      },
-      socialRelays: {
-        instagram: sr?.instagram?.enabled ? sr.instagram.target.trim().slice(0, 160) : "",
-        youtube: sr?.youtube?.enabled ? sr.youtube.target.trim().slice(0, 160) : "",
-        aparat: sr?.aparat?.enabled ? sr.aparat.target.trim().slice(0, 160) : "",
-        tiktok: sr?.tiktok?.enabled ? sr.tiktok.target.trim().slice(0, 160) : "",
-        twitter: sr?.twitter?.enabled ? sr.twitter.target.trim().slice(0, 160) : "",
-        virasty: sr?.virasty?.enabled ? sr.virasty.target.trim().slice(0, 160) : "",
-      },
+    await updateDoc(ref, {
+      ...fields,
       updatedAt: serverTimestamp(),
     });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  } catch {
+    // Fallback: cleanly replace legacy channel documents containing stale keys or missing required fields
+    try {
+      const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
+      const existingData = snap.exists() ? (snap.data() as Record<string, unknown>) : {};
+      const existingOwnerId =
+        typeof existingData.ownerId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(existingData.ownerId)
+          ? existingData.ownerId
+          : auth.currentUser?.uid || "";
+      const existingCreatedAt = existingData.createdAt;
+      const hasValidCreatedAt =
+        Boolean(existingCreatedAt) &&
+        typeof (existingCreatedAt as { toMillis?: unknown }).toMillis === "function";
+
+      await setDoc(ref, {
+        workspaceId,
+        ownerId: existingOwnerId,
+        ...fields,
+        createdAt: hasValidCreatedAt ? existingCreatedAt : serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
   }
+}
+
+export async function updateWorkspaceChannelCategories(
+  workspaceId: string,
+  channel: ChannelConfig & { verifiedTitle?: string },
+  patch: { topicGroups?: string[]; routingKeywords?: string[] }
+): Promise<void> {
+  const cleanGroups =
+    patch.topicGroups !== undefined ? normalizeTopicGroupList(patch.topicGroups) : undefined;
+  const cleanKeywords =
+    patch.routingKeywords !== undefined ? normalizeRoutingKeywordList(patch.routingKeywords) : undefined;
+  try {
+    await updateDoc(doc(db, "workspaces", workspaceId, "channels", channel.id), {
+      ...(cleanGroups !== undefined ? { topicGroups: cleanGroups } : {}),
+      ...(cleanKeywords !== undefined ? { routingKeywords: cleanKeywords } : {}),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    await saveWorkspaceChannel(workspaceId, {
+      ...channel,
+      ...(cleanGroups !== undefined ? { topicGroups: cleanGroups } : {}),
+      ...(cleanKeywords !== undefined ? { routingKeywords: cleanKeywords } : {}),
+    });
+  }
+}
+
+export async function setDefaultChannelExclusive(
+  workspaceId: string,
+  channels: Array<ChannelConfig & { verifiedTitle: string }>,
+  targetChannelId: string
+): Promise<Array<ChannelConfig & { verifiedTitle: string }>> {
+  const nextList = channels.map((ch) => ({
+    ...ch,
+    isDefault: ch.id === targetChannelId,
+  }));
+  for (let i = 0; i < channels.length; i += 1) {
+    const prev = channels[i];
+    const next = nextList[i];
+    if (Boolean(prev.isDefault) === Boolean(next.isDefault)) continue;
+    try {
+      await updateDoc(doc(db, "workspaces", workspaceId, "channels", prev.id), {
+        isDefault: next.isDefault,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      await saveWorkspaceChannel(workspaceId, next);
+    }
+  }
+  return nextList;
 }
 
 export async function deleteWorkspaceChannel(workspaceId: string, channelId: string): Promise<void> {

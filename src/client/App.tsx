@@ -1,6 +1,6 @@
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth";
-import { BarChart3, Bot, Radio, Send, Settings, ShieldCheck } from "lucide-react";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { BarChart3, Bot, Radio, Send, Settings, ShieldCheck, Shuffle } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createDefaultStudioConfig,
   type ChannelConfig,
@@ -18,6 +18,7 @@ import { PublishCenter } from "./components/PublishCenter";
 import { QuickStartGuide } from "./components/QuickStartGuide";
 import { RealTelegramBotPanel } from "./components/RealTelegramBotPanel";
 import { ReportsPanel } from "./components/ReportsPanel";
+import { SmartRoutingPanel } from "./components/SmartRoutingPanel";
 import { SubscriptionPanel } from "./components/SubscriptionPanel";
 import { WorkspaceChannelsPanel } from "./components/WorkspaceChannelsPanel";
 import { auth, authedFetch, googleProvider } from "./firebase";
@@ -46,7 +47,14 @@ import {
   type WorkspaceDoc,
 } from "./firestoreService";
 
-type DashboardTab = "publish" | "channels" | "reports" | "bot" | "subscription" | "admin";
+type DashboardTab =
+  | "publish"
+  | "channels"
+  | "routing"
+  | "reports"
+  | "bot"
+  | "subscription"
+  | "admin";
 type StoredChannel = ChannelConfig & { verifiedTitle: string };
 
 const defaults = createDefaultStudioConfig();
@@ -108,6 +116,11 @@ export const App: React.FC = () => {
   const [posts, setPosts] = useState<PublishedPostDoc[]>([]);
   const [requests, setRequests] = useState<SubscriptionRequestDoc[]>([]);
   const [activeTab, setActiveTab] = useState<DashboardTab>("publish");
+
+  const workspaceRef = useRef<WorkspaceDoc | null>(workspace);
+  workspaceRef.current = workspace;
+  const channelsRef = useRef<StoredChannel[]>(channels);
+  channelsRef.current = channels;
 
   const activeChannel = useMemo(
     () => channels.find((c) => c.id === activeChannelId) ?? channels[0] ?? null,
@@ -172,7 +185,8 @@ export const App: React.FC = () => {
         item.groupName === b[idx]?.groupName &&
         item.topicTitle === b[idx]?.topicTitle &&
         (item.targetType || "group") === (b[idx]?.targetType || "group") &&
-        (item.targetChannelId || "") === (b[idx]?.targetChannelId || "")
+        (item.targetChannelId || "") === (b[idx]?.targetChannelId || "") &&
+        (item.targetChannelIds ?? []).join(",") === (b[idx]?.targetChannelIds ?? []).join(",")
     );
   };
 
@@ -190,9 +204,10 @@ export const App: React.FC = () => {
       const p = override?.platform ?? platform;
       const sc = override?.screens ?? screens;
       const fsub = override?.forceSubChannels ?? forceSubChannels;
-      const chs = override?.channels ?? channels;
+      const chs = override?.channels ?? channelsRef.current;
       const meta = override?.adminMeta ?? adminMeta;
-      const bindings = override?.topicForumBindings ?? workspace?.topicForumBindings ?? [];
+      const currentWs = workspaceRef.current;
+      const bindings = override?.topicForumBindings ?? currentWs?.topicForumBindings ?? [];
       const routingMode = override?.defaultRoutingMode ?? defaultRoutingMode;
       const snapshot: StudioConfig & { replaceForumBindings?: boolean } = {
         ...createDefaultStudioConfig(),
@@ -201,10 +216,10 @@ export const App: React.FC = () => {
         panelSubtitle: p.panelSubtitle || DEFAULT_PANEL_SUBTITLE,
         adminPhone: meta.adminPhone || SUPER_ADMIN_PHONE,
         adminTelegramId: meta.adminTelegramId || "",
-        workspaceName: workspace?.name || p.botName,
+        workspaceName: currentWs?.name || p.botName,
         supportUsername: p.supportUsername,
         announcementChannelUsername: p.announcementUsername,
-        defaultChannelSignature: workspace?.defaultSignature || p.defaultSignature,
+        defaultChannelSignature: currentWs?.defaultSignature || p.defaultSignature,
         forceSubscriptionEnabled: p.forceSubscriptionEnabled,
         reportBackupEnabled: p.reportBackupEnabled,
         defaultRoutingMode: routingMode,
@@ -224,21 +239,46 @@ export const App: React.FC = () => {
         if (!res.ok) return false;
         const data = (await res.json()) as { topicForumBindings?: ForumTopicBinding[] };
         if (
-          workspace &&
+          currentWs &&
           !override?.replaceForumBindings &&
           Array.isArray(data.topicForumBindings) &&
           !areForumBindingsEqual(data.topicForumBindings, bindings)
         ) {
           const merged = data.topicForumBindings;
-          setWorkspace((prev) => (prev ? { ...prev, topicForumBindings: merged } : prev));
-          void updateWorkspaceDoc(workspace.id, { topicForumBindings: merged }).catch(() => {});
+          setWorkspace((prev) => {
+            const updated = prev ? { ...prev, topicForumBindings: merged } : prev;
+            workspaceRef.current = updated;
+            return updated;
+          });
+          void updateWorkspaceDoc(currentWs.id, { topicForumBindings: merged }).catch(() => {});
         }
         return true;
       } catch {
         return false;
       }
     },
-    [platform, screens, forceSubChannels, channels, workspace, adminMeta, defaultRoutingMode]
+    [platform, screens, forceSubChannels, adminMeta, defaultRoutingMode]
+  );
+
+  const handleForumBindingsChange = useCallback(
+    async (next: ForumTopicBinding[]): Promise<boolean> => {
+      const currentWs = workspaceRef.current;
+      setWorkspace((prev) => {
+        const updated = prev ? { ...prev, topicForumBindings: next } : prev;
+        workspaceRef.current = updated;
+        return updated;
+      });
+      if (!currentWs) return false;
+      await updateWorkspaceDoc(currentWs.id, { topicForumBindings: next });
+      if (isAdmin) {
+        return syncRuntimeToServer({
+          topicForumBindings: next,
+          replaceForumBindings: true,
+        });
+      }
+      return true;
+    },
+    [isAdmin, syncRuntimeToServer]
   );
 
   // Hydrate authenticated user's profile, workspace, channels, posts, and requests
@@ -400,6 +440,7 @@ export const App: React.FC = () => {
   const navItems: Array<{ id: DashboardTab; label: string; Icon: React.FC<{ className?: string }> }> = [
     { id: "publish", label: "انتشار", Icon: Send },
     { id: "channels", label: "کانال‌ها", Icon: Radio },
+    { id: "routing", label: "هدایت هوشمند", Icon: Shuffle },
     { id: "reports", label: "گزارش‌ها", Icon: BarChart3 },
     { id: "bot", label: "اتصال ربات", Icon: Bot },
     { id: "subscription", label: "تنظیمات و اشتراک", Icon: Settings },
@@ -554,14 +595,22 @@ export const App: React.FC = () => {
                 channels={channels}
                 activeChannel={activeChannel}
                 onSelectChannel={setActiveChannelId}
-                onChannelsChange={async (next) => {
+                onChannelsChange={async (next, options) => {
+                  channelsRef.current = next;
                   setChannels(next);
+                  if (options?.skipRuntimeSync) return true;
                   if (isAdmin) {
                     return syncRuntimeToServer({
                       platform,
                       screens,
                       forceSubChannels,
                       channels: next,
+                      ...(options?.topicForumBindings !== undefined
+                        ? {
+                            topicForumBindings: options.topicForumBindings,
+                            replaceForumBindings: true,
+                          }
+                        : {}),
                     });
                   }
                   return false;
@@ -571,6 +620,7 @@ export const App: React.FC = () => {
                 relaysConfigured={relaysConfigured}
                 socialConfigured={socialConfigured}
                 onGoToMessengerGuide={() => setActiveTab("subscription")}
+                onGoToRouting={() => setActiveTab("routing")}
                 platformModules={{
                   rubika: platform.modules.rubika && workspace.modules.rubika,
                   bale: platform.modules.bale && workspace.modules.bale,
@@ -600,17 +650,42 @@ export const App: React.FC = () => {
                     (workspace.socialModules?.virasty ?? true),
                 }}
                 topicForumBindings={workspace.topicForumBindings ?? []}
-                onForumBindingsChange={async (next) => {
-                  setWorkspace((prev) => (prev ? { ...prev, topicForumBindings: next } : prev));
-                  await updateWorkspaceDoc(workspace.id, { topicForumBindings: next });
+                onForumBindingsChange={handleForumBindingsChange}
+              />
+            )}
+
+            {activeTab === "routing" && (
+              <SmartRoutingPanel
+                botUsername={platform.botUsername || DEFAULT_BOT_USERNAME}
+                isAdmin={isAdmin}
+                workspaceId={workspace.id}
+                channels={channels}
+                activeChannel={activeChannel}
+                onSelectChannel={setActiveChannelId}
+                onChannelsChange={async (next, options) => {
+                  channelsRef.current = next;
+                  setChannels(next);
+                  if (options?.skipRuntimeSync) return true;
                   if (isAdmin) {
                     return syncRuntimeToServer({
-                      topicForumBindings: next,
-                      replaceForumBindings: true,
+                      platform,
+                      screens,
+                      forceSubChannels,
+                      channels: next,
+                      ...(options?.topicForumBindings !== undefined
+                        ? {
+                            topicForumBindings: options.topicForumBindings,
+                            replaceForumBindings: true,
+                          }
+                        : {}),
                     });
                   }
-                  return true;
+                  return false;
                 }}
+                defaultSignature={workspace.defaultSignature}
+                botConfigured={botConfigured}
+                topicForumBindings={workspace.topicForumBindings ?? []}
+                onForumBindingsChange={handleForumBindingsChange}
                 defaultRoutingMode={defaultRoutingMode}
                 onDefaultRoutingModeChange={async (mode) => {
                   setDefaultRoutingMode(mode);
@@ -621,6 +696,7 @@ export const App: React.FC = () => {
                     }).catch(() => null);
                   }
                 }}
+                onGoToChannels={() => setActiveTab("channels")}
               />
             )}
 

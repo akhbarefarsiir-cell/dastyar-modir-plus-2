@@ -40,6 +40,7 @@ import {
   dispatchSocialRelays,
   editForumTopicAndBinding,
   editTelegramMessageMedia,
+  ensureForumTopicForChannel,
   getDefaultRoutingMode,
   getForumTopicBindings,
   getPollingStatus,
@@ -544,11 +545,44 @@ studioRouter.post("/telegram/forum/setup-topics", requireFirebaseAdmin, async (r
   }
 
   const onlyMissing = req.body?.onlyMissing !== false;
-  const outcome = await setupGroupForumTopics({ targetChatId: chatId, onlyMissing });
+  const extraGroups = Array.isArray(req.body?.extraGroups)
+    ? req.body.extraGroups
+        .filter((g: unknown): g is string => typeof g === "string" && g.trim().length > 0)
+        .map((g: string) => g.trim().slice(0, 40))
+        .slice(0, 30)
+    : [];
+  const outcome = await setupGroupForumTopics({ targetChatId: chatId, onlyMissing, extraGroups });
   if (!outcome.ok) {
     res.status(outcome.needsForumEnable || outcome.needsManageTopicsPermission ? 409 : 422).json(outcome);
     return;
   }
+  res.json(outcome);
+});
+
+studioRouter.post("/telegram/forum/ensure-channel-topic", requireFirebaseAdmin, async (req: FirebaseAuthRequest, res: Response) => {
+  const channelId = typeof req.body?.channelId === "string" ? req.body.channelId.trim().slice(0, 128) : "";
+  const channelName = typeof req.body?.channelName === "string" ? req.body.channelName.trim().slice(0, 100) : "";
+  const channelChatId = typeof req.body?.channelChatId === "string" ? req.body.channelChatId.trim().slice(0, 64) : "";
+  if (!channelId || !channelName) {
+    res.status(422).json({
+      ok: false,
+      error: "شناسه و نام کانال برای ساخت تاپیک اختصاصی الزامی است.",
+    });
+    return;
+  }
+  const forumChatIds = Array.isArray(req.body?.forumChatIds)
+    ? req.body.forumChatIds
+        .filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0)
+        .map((id: string) => id.trim().slice(0, 64))
+        .slice(0, 10)
+    : undefined;
+
+  const outcome = await ensureForumTopicForChannel({
+    channelId,
+    channelName,
+    channelChatId,
+    forumChatIds,
+  });
   res.json(outcome);
 });
 
@@ -605,6 +639,9 @@ studioRouter.post("/telegram/forum/create-topic", requireFirebaseAdmin, async (r
   const groupName = typeof req.body?.groupName === "string" ? req.body.groupName.trim() : "";
   const targetChannelId =
     typeof req.body?.targetChannelId === "string" ? req.body.targetChannelId.trim() : undefined;
+  const targetChannelIds = Array.isArray(req.body?.targetChannelIds)
+    ? req.body.targetChannelIds.filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0).slice(0, 30)
+    : undefined;
 
   const outcome = await createSingleForumTopic({
     chatId,
@@ -612,6 +649,7 @@ studioRouter.post("/telegram/forum/create-topic", requireFirebaseAdmin, async (r
     targetType,
     groupName,
     targetChannelId,
+    targetChannelIds,
   });
   res.status(outcome.ok ? 200 : 422).json(outcome);
 });
@@ -634,6 +672,9 @@ studioRouter.post("/telegram/forum/edit-topic", requireFirebaseAdmin, async (req
   const groupName = typeof req.body?.groupName === "string" ? req.body.groupName.trim() : "";
   const targetChannelId =
     typeof req.body?.targetChannelId === "string" ? req.body.targetChannelId.trim() : undefined;
+  const targetChannelIds = Array.isArray(req.body?.targetChannelIds)
+    ? req.body.targetChannelIds.filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0).slice(0, 30)
+    : undefined;
   const renameInTelegram = req.body?.renameInTelegram === true;
 
   const outcome = await editForumTopicAndBinding({
@@ -645,6 +686,7 @@ studioRouter.post("/telegram/forum/edit-topic", requireFirebaseAdmin, async (req
     targetType,
     groupName,
     targetChannelId,
+    targetChannelIds,
     renameInTelegram,
   });
   res.status(outcome.ok ? 200 : 422).json(outcome);

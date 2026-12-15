@@ -301,19 +301,19 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   }, [channels, selectedChannelIds, activeChannel]);
 
   const toggleChannelSelection = (chId: string) => {
-    setSelectedChannelIds((prev) => {
-      const exists = prev.includes(chId);
-      if (exists) {
-        if (prev.length === 1) return prev;
-        const next = prev.filter((id) => id !== chId);
-        if (activeChannel?.id === chId && next[0]) {
-          onSelectChannel(next[0]);
-        }
-        return next;
+    const exists = selectedChannelIds.includes(chId);
+    if (exists) {
+      if (selectedChannelIds.length === 1) return;
+      const next = selectedChannelIds.filter((id) => id !== chId);
+      setSelectedChannelIds(next);
+      if (activeChannel?.id === chId && next[0]) {
+        onSelectChannel(next[0]);
       }
-      onSelectChannel(chId);
-      return [...prev, chId];
-    });
+      return;
+    }
+    const next = [...selectedChannelIds, chId];
+    setSelectedChannelIds(next);
+    onSelectChannel(chId);
   };
 
   const selectChannelGroupPreset = (groupName: string) => {
@@ -1804,9 +1804,9 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {repeatUnit === "weekly_time" && (
+                  {(repeatUnit === "weekly_time" || repeatUnit === "days" || repeatUnit === "weeks") && (
                     <label className="block font-semibold text-slate-700">
-                      <span>ساعت انتشار هفتگی</span>
+                      <span>{repeatUnit === "weekly_time" ? "ساعت انتشار هفتگی" : "ساعت انتشار"}</span>
                       <input
                         type="time"
                         dir="ltr"
@@ -2171,9 +2171,13 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {schedRepeatUnit === "weekly_time" && (
+                  {(schedRepeatUnit === "weekly_time" ||
+                    schedRepeatUnit === "days" ||
+                    schedRepeatUnit === "weeks") && (
                     <label className="block font-semibold text-slate-700">
-                      <span>ساعت انتشار هفتگی</span>
+                      <span>
+                        {schedRepeatUnit === "weekly_time" ? "ساعت انتشار هفتگی" : "ساعت انتشار"}
+                      </span>
                       <input
                         type="time"
                         dir="ltr"
