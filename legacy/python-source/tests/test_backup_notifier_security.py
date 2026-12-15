@@ -10,6 +10,7 @@ def test_allow_list_is_loaded_from_private_environment(monkeypatch):
 
 def test_invalid_or_empty_allow_list_denies_everyone(monkeypatch):
     monkeypatch.setenv("BACKUP_NOTIFIER_ALLOWED_TELEGRAM_USER_IDS", "not-an-id, -2,,")
+    monkeypatch.setattr(security, "ALLOWED_TELEGRAM_USER_IDS", frozenset())
     assert security._load_allowed_ids() == frozenset()
     assert not security.is_allowed(1)
     assert not security.is_allowed(None)
