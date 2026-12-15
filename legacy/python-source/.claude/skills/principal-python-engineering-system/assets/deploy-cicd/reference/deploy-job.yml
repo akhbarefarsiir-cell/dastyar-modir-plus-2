@@ -1,0 +1,84 @@
+  # >>> deploy-cicd: generated from deploy/cicd.json by the skill's assets/deploy-cicd/render.py; edit the config, not this block
+  # Auto-deploy of domestic-transfer-bot after green tests on main (help: 18-استقرار-خودکار-CI-CD.md). Does nothing until the
+  # DEPLOY_* repository secrets exist; repository variable DEPLOY_ENABLED=false pauses it.
+  deploy:
+    needs: test
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: deploy-domestic-transfer-bot
+      cancel-in-progress: false
+    steps:
+      - name: Deploy to server over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          OLD_SETUP: ${{ secrets.DEPLOY_SSH_KEY_B64 != '' }}
+        run: |
+          set -euo pipefail
+          DEPLOY_HOST="$(printf '%s' "$DEPLOY_HOST" | tr -d '[:space:]')"
+          DEPLOY_PORT="$(printf '%s' "$DEPLOY_PORT" | tr -d '[:space:]')"
+          DEPLOY_USER="$(printf '%s' "$DEPLOY_USER" | tr -d '[:space:]')"
+          if [ "$OLD_SETUP" = "true" ] && [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "::error::old auto-deploy setup found (secret DEPLOY_SSH_KEY_B64); it no longer works. Set up the standard one from help/18-استقرار-خودکار-CI-CD.md"
+            exit 1
+          fi
+          missing=""
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS; do
+            if [ -z "${!name:-}" ]; then missing="$missing $name"; fi
+          done
+          if [ "$missing" = " DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS" ]; then
+            echo "::warning::auto-deploy is not configured: no DEPLOY_* repository secrets found (help/18-استقرار-خودکار-CI-CD.md)"
+            exit 0
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::missing repository secrets:$missing (help/18-استقرار-خودکار-CI-CD.md)"
+            exit 1
+          fi
+          case "$DEPLOY_HOST" in
+            *[!A-Za-z0-9.-]*)
+              echo "::error::secret DEPLOY_HOST must be only the server IP or domain, like 203.0.113.10 (no http://, user@, :port or other text) (help/18-استقرار-خودکار-CI-CD.md)"
+              exit 1
+              ;;
+          esac
+          case "${DEPLOY_PORT:-22}" in
+            *[!0-9]*)
+              echo "::error::secret DEPLOY_PORT must be only a number, like 22 (help/18-استقرار-خودکار-CI-CD.md)"
+              exit 1
+              ;;
+          esac
+          install -m 700 -d ~/.ssh
+          case "$DEPLOY_SSH_KEY" in
+            *BEGIN*)
+              printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' > ~/.ssh/deploy_domestic_transfer_bot
+              ;;
+            *)
+              printf '%s' "$DEPLOY_SSH_KEY" | tr -d '[:space:]' | base64 -d > ~/.ssh/deploy_domestic_transfer_bot 2>/dev/null || true
+              ;;
+          esac
+          chmod 600 ~/.ssh/deploy_domestic_transfer_bot
+          case "$DEPLOY_SSH_KEY" in
+            ssh-ed25519*|ssh-rsa*|ecdsa-*)
+              echo "::error::secret DEPLOY_SSH_KEY holds a PUBLIC key (.pub); it needs the single line printed by: base64 -w0 ~/.ssh/gha_domestic_transfer_bot (help/18-استقرار-خودکار-CI-CD.md)"
+              exit 1
+              ;;
+          esac
+          if ! ssh-keygen -y -f ~/.ssh/deploy_domestic_transfer_bot >/dev/null; then
+            echo "::error::secret DEPLOY_SSH_KEY is not a valid private key; paste the single line printed by: base64 -w0 ~/.ssh/gha_domestic_transfer_bot (help/18-استقرار-خودکار-CI-CD.md)"
+            exit 1
+          fi
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          if [ "${DEPLOY_PORT:-22}" = "22" ]; then HOST_ENTRY="$DEPLOY_HOST"; else HOST_ENTRY="[$DEPLOY_HOST]:$DEPLOY_PORT"; fi
+          if ! ssh-keygen -F "$HOST_ENTRY" -f ~/.ssh/known_hosts >/dev/null; then
+            echo "::error::secret DEPLOY_KNOWN_HOSTS has no line for $HOST_ENTRY; re-run the ssh-keyscan command with the same host and port as DEPLOY_HOST/DEPLOY_PORT (help/18-استقرار-خودکار-CI-CD.md)"
+            exit 1
+          fi
+          ssh -i ~/.ssh/deploy_domestic_transfer_bot -p "${DEPLOY_PORT:-22}" \
+            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=30 \
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=4 \
+            "$DEPLOY_USER@$DEPLOY_HOST" deploy-domestic-transfer-bot </dev/null
+  # <<< deploy-cicd
