@@ -154,6 +154,9 @@ class Settings(BaseSettings):
     off. Empty means no default signature at all. In `.env` write line
     breaks as `\\n` inside double quotes."""
 
+    # Comma-separated private allow-list; never commit real IDs.
+    bootstrap_super_admin_telegram_ids: str = ""
+    # Backward-compatible single-ID setting.
     bootstrap_super_admin_telegram_id: int | None = None
 
     @field_validator("bootstrap_super_admin_telegram_id", mode="before")
