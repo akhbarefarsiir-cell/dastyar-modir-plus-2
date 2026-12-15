@@ -29,7 +29,7 @@ but a mapping entry is not proof that runtime behavior is complete.
 | Bot/runtime | aiogram + FastAPI | custom Telegram runtime + Express |
 | Persistence | PostgreSQL + SQLAlchemy + Alembic | Firebase/Firestore-oriented services and local store |
 | Background work | Redis + arq workers | in-process scheduler/runtime paths |
-| Test inventory | 100+ Python test files | no Python backend test suite |
+| Test inventory | 88 Python test files in source; 81 imported after exclusions | no Python backend test suite |
 
 Counts are Git tree counts at the inspected refs, not measures of feature completeness.
 
@@ -83,7 +83,7 @@ as unresolved or requiring hardening in the TypeScript application:
 5. API-side 2FA step-up is not equivalent to Bot-side gating.
 6. Durable per-destination idempotency for external sends needs hardening.
 7. Architecture and implementation documentation have drifted.
-8. The full Python test suite was not verified in the prior audit environment.
+8. The full Python test suite was not verified in the prior audit environment. The imported snapshot contains 81 test files; 7 backup-related tests were excluded with the confidential backup components.
 
 The public audit report says the money representation was changed to
 PostgreSQL `NUMERIC(18,2)` in the Python package; this imported snapshot retains
