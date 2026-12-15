@@ -3,9 +3,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   collectChannelGroups,
   formatCaption,
+  formatScheduleRecurrenceLabel,
   getChannelsForGroup,
   MESSENGER_META,
+  PERSIAN_WEEKDAYS,
   QUEUE_MODE_LABELS,
+  REPEAT_UNIT_LABELS,
   resolveWatermarkPosition,
   safeExternalUrl,
   SIGNATURE_POSITION_LABELS,
@@ -14,6 +17,7 @@ import {
   type FixedWatermarkPosition,
   type MediaPosition,
   type MenuScreenId,
+  type RepeatScheduleUnit,
   type ScheduleKind,
   type ScheduledPublishJobSummary,
   type SignaturePosition,
@@ -25,6 +29,12 @@ import {
   updateWorkspacePost,
   type PublishedPostDoc,
 } from "../firestoreService";
+import {
+  formatJalaliDateShortFa,
+  formatJalaliDateTimeFa,
+  toPersianDigits,
+} from "../utils/jalali";
+import { JalaliDateTimePicker } from "./JalaliDateTimePicker";
 import { TelegramPhone } from "./TelegramPhone";
 
 const MAX_UPLOAD_BYTES = 14 * 1024 * 1024;
@@ -207,7 +217,10 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   const [sendMode, setSendMode] = useState<"immediate" | ScheduleKind>("immediate");
   const [delayMinutes, setDelayMinutes] = useState(15);
   const [scheduledRunAt, setScheduledRunAt] = useState("");
-  const [repeatIntervalMinutes, setRepeatIntervalMinutes] = useState(60);
+  const [repeatUnit, setRepeatUnit] = useState<RepeatScheduleUnit>("hours");
+  const [repeatEvery, setRepeatEvery] = useState(1);
+  const [scheduledTime, setScheduledTime] = useState("09:00");
+  const [scheduledWeekday, setScheduledWeekday] = useState(6);
   const [maxRuns, setMaxRuns] = useState("");
   const [scheduledJobs, setScheduledJobs] = useState<ScheduledPublishJobSummary[]>([]);
   const [jobsLoading, setJobsLoading] = useState(false);
@@ -222,7 +235,10 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   const [schedRawText, setSchedRawText] = useState("");
   const [schedDelayMinutes, setSchedDelayMinutes] = useState(15);
   const [schedRunAt, setSchedRunAt] = useState("");
-  const [schedRepeatIntervalMinutes, setSchedRepeatIntervalMinutes] = useState(60);
+  const [schedRepeatUnit, setSchedRepeatUnit] = useState<RepeatScheduleUnit>("hours");
+  const [schedRepeatEvery, setSchedRepeatEvery] = useState(1);
+  const [schedScheduledTime, setSchedScheduledTime] = useState("09:00");
+  const [schedScheduledWeekday, setSchedScheduledWeekday] = useState(6);
   const [schedMaxRuns, setSchedMaxRuns] = useState("");
   const [schedBoldFirstLine, setSchedBoldFirstLine] = useState(true);
   const [schedMediaType, setSchedMediaType] = useState<"photo" | "video" | null>(null);
@@ -512,8 +528,15 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
           delayMinutes: schedKind === "delay" ? schedDelayMinutes : undefined,
           runAt:
             schedKind === "once" && schedRunAt ? new Date(schedRunAt).toISOString() : undefined,
+          repeatUnit: schedKind === "recurring" ? schedRepeatUnit : undefined,
+          repeatEvery: schedKind === "recurring" ? schedRepeatEvery : undefined,
           repeatIntervalMinutes:
-            schedKind === "recurring" ? schedRepeatIntervalMinutes : undefined,
+            schedKind === "recurring" && schedRepeatUnit === "minutes"
+              ? schedRepeatEvery
+              : undefined,
+          scheduledTime: schedKind === "recurring" ? schedScheduledTime : undefined,
+          scheduledWeekday: schedKind === "recurring" ? schedScheduledWeekday : undefined,
+          timezoneOffsetMinutes: -new Date().getTimezoneOffset(),
           maxRuns:
             schedKind === "recurring" && Number.isFinite(maxRunsParsed) && maxRunsParsed > 0
               ? maxRunsParsed
@@ -541,8 +564,8 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
         ok: true,
         text:
           schedKind === "recurring"
-            ? `ارسال تکرارشونده هر ${schedRepeatIntervalMinutes} دقیقه در صف ثبت شد.`
-            : `پیام در صف زمان‌بندی ثبت شد (${new Date(data.job.nextRunAt).toLocaleString("fa-IR")}).`,
+            ? `ارسال تکرارشونده (${formatScheduleRecurrenceLabel(data.job)}) در صف ثبت شد — اجرای بعدی: ${formatJalaliDateTimeFa(data.job.nextRunAt)}.`
+            : `پیام در صف زمان‌بندی ثبت شد (${formatJalaliDateTimeFa(data.job.nextRunAt)}).`,
       });
     } finally {
       setSchedBusy(false);
@@ -726,7 +749,13 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
             kind: sendMode,
             delayMinutes: sendMode === "delay" ? delayMinutes : undefined,
             runAt: sendMode === "once" && scheduledRunAt ? new Date(scheduledRunAt).toISOString() : undefined,
-            repeatIntervalMinutes: sendMode === "recurring" ? repeatIntervalMinutes : undefined,
+            repeatUnit: sendMode === "recurring" ? repeatUnit : undefined,
+            repeatEvery: sendMode === "recurring" ? repeatEvery : undefined,
+            repeatIntervalMinutes:
+              sendMode === "recurring" && repeatUnit === "minutes" ? repeatEvery : undefined,
+            scheduledTime: sendMode === "recurring" ? scheduledTime : undefined,
+            scheduledWeekday: sendMode === "recurring" ? scheduledWeekday : undefined,
+            timezoneOffsetMinutes: -new Date().getTimezoneOffset(),
             maxRuns:
               sendMode === "recurring" && Number.isFinite(maxRunsParsed) && maxRunsParsed > 0
                 ? maxRunsParsed
@@ -750,8 +779,8 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
           ok: true,
           text:
             sendMode === "recurring"
-              ? `ارسال دوره‌ای برای ${data.job.channelNames.join("، ")} هر ${repeatIntervalMinutes} دقیقه ثبت شد.`
-              : `پیام در صف زمان‌بندی ثبت شد (${new Date(data.job.nextRunAt).toLocaleString("fa-IR")}).`,
+              ? `ارسال دوره‌ای برای ${data.job.channelNames.join("، ")} (${formatScheduleRecurrenceLabel(data.job)}) ثبت شد — اجرای بعدی: ${formatJalaliDateTimeFa(data.job.nextRunAt)}.`
+              : `پیام در صف زمان‌بندی ثبت شد (${formatJalaliDateTimeFa(data.job.nextRunAt)}).`,
         });
         return;
       }
@@ -1685,47 +1714,121 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
             )}
 
             {sendMode === "once" && (
-              <div className="flex flex-wrap items-center gap-3 text-xs">
-                <label className="flex flex-wrap items-center gap-2 font-semibold text-slate-700">
-                  <span>تاریخ و ساعت دقیق انتشار:</span>
-                  <input
-                    type="datetime-local"
-                    dir="ltr"
-                    value={scheduledRunAt}
-                    onChange={(e) => setScheduledRunAt(e.target.value)}
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs"
-                  />
-                </label>
-              </div>
+              <JalaliDateTimePicker
+                value={scheduledRunAt}
+                onChange={setScheduledRunAt}
+                label="تاریخ و ساعت دقیق انتشار (تقویم شمسی):"
+              />
             )}
 
             {sendMode === "recurring" && (
-              <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-                <label className="block font-semibold text-slate-700">
-                  <span>فاصله بین هر تکرار (دقیقه)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={43200}
-                    value={repeatIntervalMinutes}
-                    onChange={(e) =>
-                      setRepeatIntervalMinutes(Math.max(1, Number(e.target.value) || 1))
-                    }
-                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
-                  />
-                </label>
-                <label className="block font-semibold text-slate-700">
-                  <span>سقف دفعات تکرار (خالی = نامحدود)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={maxRuns}
-                    onChange={(e) => setMaxRuns(e.target.value)}
-                    placeholder="مثلاً 10"
-                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
-                  />
-                </label>
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block font-semibold text-slate-700">
+                    <span>الگوی تکرار</span>
+                    <select
+                      value={repeatUnit}
+                      onChange={(e) => setRepeatUnit(e.target.value as RepeatScheduleUnit)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900"
+                    >
+                      {(Object.keys(REPEAT_UNIT_LABELS) as RepeatScheduleUnit[]).map((u) => (
+                        <option key={u} value={u}>
+                          {REPEAT_UNIT_LABELS[u]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {(repeatUnit === "minutes" ||
+                    repeatUnit === "hours" ||
+                    repeatUnit === "days" ||
+                    repeatUnit === "weeks") && (
+                    <label className="block font-semibold text-slate-700">
+                      <span>
+                        {repeatUnit === "minutes"
+                          ? "هر چند دقیقه؟"
+                          : repeatUnit === "hours"
+                            ? "هر چند ساعت؟"
+                            : repeatUnit === "days"
+                              ? "هر چند روز؟"
+                              : "هر چند هفته؟"}
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={
+                          repeatUnit === "minutes"
+                            ? 43200
+                            : repeatUnit === "hours"
+                              ? 720
+                              : repeatUnit === "days"
+                                ? 365
+                                : 52
+                        }
+                        value={repeatEvery}
+                        onChange={(e) => setRepeatEvery(Math.max(1, Number(e.target.value) || 1))}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </label>
+                  )}
+
+                  {repeatUnit === "daily_time" && (
+                    <label className="block font-semibold text-slate-700">
+                      <span>ساعت انتشار روزانه</span>
+                      <input
+                        type="time"
+                        dir="ltr"
+                        value={scheduledTime}
+                        onChange={(e) => setScheduledTime(e.target.value || "09:00")}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </label>
+                  )}
+
+                  {repeatUnit === "weekly_time" && (
+                    <label className="block font-semibold text-slate-700">
+                      <span>روز هفته (شمسی)</span>
+                      <select
+                        value={scheduledWeekday}
+                        onChange={(e) => setScheduledWeekday(Number(e.target.value))}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900"
+                      >
+                        {PERSIAN_WEEKDAYS.map((wd) => (
+                          <option key={wd.value} value={wd.value}>
+                            {wd.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {repeatUnit === "weekly_time" && (
+                    <label className="block font-semibold text-slate-700">
+                      <span>ساعت انتشار هفتگی</span>
+                      <input
+                        type="time"
+                        dir="ltr"
+                        value={scheduledTime}
+                        onChange={(e) => setScheduledTime(e.target.value || "09:00")}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </label>
+                  )}
+                  <label className="block font-semibold text-slate-700">
+                    <span>سقف دفعات تکرار (خالی = نامحدود)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={maxRuns}
+                      onChange={(e) => setMaxRuns(e.target.value)}
+                      placeholder="مثلاً 10"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                    />
+                  </label>
+                </div>
               </div>
             )}
           </div>
@@ -1742,11 +1845,17 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                 {busy
                   ? "در حال ثبت..."
                   : sendMode === "delay"
-                    ? `ارسال با ${delayMinutes} دقیقه تاخیر`
+                    ? `ارسال با ${toPersianDigits(delayMinutes)} دقیقه تاخیر`
                     : sendMode === "once"
                       ? "ثبت انتشار زمان‌دار"
                       : sendMode === "recurring"
-                        ? `ثبت ارسال تکرارشونده (هر ${repeatIntervalMinutes} دقیقه)`
+                        ? `ثبت ارسال تکرارشونده (${formatScheduleRecurrenceLabel({
+                            kind: "recurring",
+                            repeatUnit,
+                            repeatEvery,
+                            scheduledTime,
+                            scheduledWeekday,
+                          })})`
                         : targetChannels.length > 1
                           ? `انتشار هم‌زمان در ${targetChannels.length} کانال`
                           : "انتشار واقعی در تلگرام"}
@@ -1970,45 +2079,123 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
             )}
 
             {schedKind === "once" && (
-              <label className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-700">
-                <span>تاریخ و ساعت دقیق انتشار:</span>
-                <input
-                  type="datetime-local"
-                  dir="ltr"
-                  value={schedRunAt}
-                  onChange={(e) => setSchedRunAt(e.target.value)}
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs"
-                />
-              </label>
+              <JalaliDateTimePicker
+                value={schedRunAt}
+                onChange={setSchedRunAt}
+                label="تاریخ و ساعت دقیق انتشار (تقویم شمسی):"
+              />
             )}
 
             {schedKind === "recurring" && (
-              <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-                <label className="block font-semibold text-slate-700">
-                  <span>فاصله بین هر تکرار (دقیقه)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={43200}
-                    value={schedRepeatIntervalMinutes}
-                    onChange={(e) =>
-                      setSchedRepeatIntervalMinutes(Math.max(1, Number(e.target.value) || 1))
-                    }
-                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
-                  />
-                </label>
-                <label className="block font-semibold text-slate-700">
-                  <span>سقف دفعات تکرار (خالی = نامحدود)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={schedMaxRuns}
-                    onChange={(e) => setSchedMaxRuns(e.target.value)}
-                    placeholder="مثلاً 10"
-                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
-                  />
-                </label>
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block font-semibold text-slate-700">
+                    <span>الگوی تکرار</span>
+                    <select
+                      value={schedRepeatUnit}
+                      onChange={(e) => setSchedRepeatUnit(e.target.value as RepeatScheduleUnit)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900"
+                    >
+                      {(Object.keys(REPEAT_UNIT_LABELS) as RepeatScheduleUnit[]).map((u) => (
+                        <option key={u} value={u}>
+                          {REPEAT_UNIT_LABELS[u]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {(schedRepeatUnit === "minutes" ||
+                    schedRepeatUnit === "hours" ||
+                    schedRepeatUnit === "days" ||
+                    schedRepeatUnit === "weeks") && (
+                    <label className="block font-semibold text-slate-700">
+                      <span>
+                        {schedRepeatUnit === "minutes"
+                          ? "هر چند دقیقه؟"
+                          : schedRepeatUnit === "hours"
+                            ? "هر چند ساعت؟"
+                            : schedRepeatUnit === "days"
+                              ? "هر چند روز؟"
+                              : "هر چند هفته؟"}
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={
+                          schedRepeatUnit === "minutes"
+                            ? 43200
+                            : schedRepeatUnit === "hours"
+                              ? 720
+                              : schedRepeatUnit === "days"
+                                ? 365
+                                : 52
+                        }
+                        value={schedRepeatEvery}
+                        onChange={(e) =>
+                          setSchedRepeatEvery(Math.max(1, Number(e.target.value) || 1))
+                        }
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </label>
+                  )}
+
+                  {schedRepeatUnit === "daily_time" && (
+                    <label className="block font-semibold text-slate-700">
+                      <span>ساعت انتشار روزانه</span>
+                      <input
+                        type="time"
+                        dir="ltr"
+                        value={schedScheduledTime}
+                        onChange={(e) => setSchedScheduledTime(e.target.value || "09:00")}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </label>
+                  )}
+
+                  {schedRepeatUnit === "weekly_time" && (
+                    <label className="block font-semibold text-slate-700">
+                      <span>روز هفته (شمسی)</span>
+                      <select
+                        value={schedScheduledWeekday}
+                        onChange={(e) => setSchedScheduledWeekday(Number(e.target.value))}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-900"
+                      >
+                        {PERSIAN_WEEKDAYS.map((wd) => (
+                          <option key={wd.value} value={wd.value}>
+                            {wd.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {schedRepeatUnit === "weekly_time" && (
+                    <label className="block font-semibold text-slate-700">
+                      <span>ساعت انتشار هفتگی</span>
+                      <input
+                        type="time"
+                        dir="ltr"
+                        value={schedScheduledTime}
+                        onChange={(e) => setSchedScheduledTime(e.target.value || "09:00")}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </label>
+                  )}
+                  <label className="block font-semibold text-slate-700">
+                    <span>سقف دفعات تکرار (خالی = نامحدود)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={schedMaxRuns}
+                      onChange={(e) => setSchedMaxRuns(e.target.value)}
+                      placeholder="مثلاً 10"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs tabular-nums"
+                    />
+                  </label>
+                </div>
               </div>
             )}
 
@@ -2144,23 +2331,14 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                       </p>
                     </td>
                     <td className="py-3 pr-3 text-slate-600">
-                      {job.kind === "recurring"
-                        ? `تکرار هر ${job.repeatIntervalMinutes} دقیقه`
-                        : job.kind === "delay"
-                          ? `با تاخیر ${job.delayMinutes} دقیقه`
-                          : "زمان مشخص"}
+                      {formatScheduleRecurrenceLabel(job)}
                       <div className="font-mono text-[11px] tabular-nums text-slate-400">
-                        اجرا: {job.runCount}
-                        {job.maxRuns ? ` / ${job.maxRuns}` : ""}
+                        اجرا: {toPersianDigits(job.runCount)}
+                        {job.maxRuns ? ` / ${toPersianDigits(job.maxRuns)}` : ""}
                       </div>
                     </td>
                     <td className="py-3 pr-3 tabular-nums text-slate-700">
-                      {new Date(job.nextRunAt).toLocaleString("fa-IR", {
-                        month: "short",
-                        day: "numeric",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })}
+                      {formatJalaliDateShortFa(job.nextRunAt)}
                     </td>
                     <td className="py-3 pr-3">
                       <span

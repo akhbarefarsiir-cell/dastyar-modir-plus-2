@@ -15,11 +15,14 @@ import {
   SOCIAL_PLATFORMS,
   type DomesticMessengerKey,
   type ExtendedMessengerKey,
+  type ForumTopicTargetType,
   type MediaPosition,
   type MessengerKey,
+  type RepeatScheduleUnit,
   type ScheduleKind,
   type SocialPlatformKey,
   type StudioConfig,
+  type TopicRoutingMode,
   type WatermarkConfig,
   type WatermarkPosition,
 } from "../shared/studio.js";
@@ -31,10 +34,13 @@ import {
 import {
   callTelegramApi,
   createScheduledJob,
+  createSingleForumTopic,
   deleteScheduledJob,
   dispatchDomesticRelays,
   dispatchSocialRelays,
+  editForumTopicAndBinding,
   editTelegramMessageMedia,
+  getDefaultRoutingMode,
   getForumTopicBindings,
   getPollingStatus,
   getRelayCredentialsSummary,
@@ -47,6 +53,7 @@ import {
   getSocialTokenConfigured,
   getWebhookSecretInfo,
   getWebhookUrlInfo,
+  inspectForumGroup,
   isAuthProtectedPreviewUrl,
   isStoredMediaPath,
   listScheduledJobs,
@@ -60,6 +67,7 @@ import {
   runScheduledJobNow,
   savePostMediaBuffer,
   sendTelegramMediaPost,
+  setDefaultRoutingMode,
   setRelayCredentials,
   setRuntimeConfig,
   setSocialCredentials,
@@ -68,6 +76,7 @@ import {
   stopTelegramPolling,
   syncTelegramBotCommands,
   testDomesticRelayConnection,
+  testForumTopicBinding,
   testSocialConnection,
   toggleScheduledJob,
   updateForumTopicBindings,
@@ -221,6 +230,7 @@ studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
     webhookSecretSource: webhookSecretInfo.source,
     channelsCount: getRuntimeConfig().channels.length,
     forumBindingsCount: getForumTopicBindings().length,
+    defaultRoutingMode: getDefaultRoutingMode(),
     polling: getPollingStatus(),
     relaysConfigured: {
       rubika: getRelayTokenConfigured("rubika"),
@@ -540,6 +550,104 @@ studioRouter.post("/telegram/forum/setup-topics", requireFirebaseAdmin, async (r
     return;
   }
   res.json(outcome);
+});
+
+studioRouter.post("/telegram/forum/inspect-group", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
+  const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
+  if (!isValidTelegramChatId(chatId)) {
+    res.status(422).json({
+      ok: false,
+      error: "شناسه گروه تلگرام نامعتبر است. مثال: -1001234567890 یا @group_username",
+    });
+    return;
+  }
+  const report = await inspectForumGroup(chatId);
+  res.status(report.ok ? 200 : 422).json(report);
+});
+
+studioRouter.post("/telegram/forum/test-topic", requireFirebaseAdmin, async (req: FirebaseAuthRequest, res: Response) => {
+  const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
+  if (!isValidTelegramChatId(chatId)) {
+    res.status(422).json({ ok: false, error: "شناسه گروه تلگرام نامعتبر است." });
+    return;
+  }
+  const threadNum = Number(req.body?.threadId);
+  const threadId = Number.isFinite(threadNum) && threadNum >= 0 ? Math.floor(threadNum) : 0;
+  const text = typeof req.body?.text === "string" ? req.body.text.slice(0, 600) : undefined;
+  const outcome = await testForumTopicBinding({ chatId, threadId, text });
+  res.status(outcome.ok ? 200 : 422).json(outcome);
+});
+
+studioRouter.post("/telegram/forum/test-report", requireFirebaseAdmin, async (_req: FirebaseAuthRequest, res: Response) => {
+  const outcome = await notifyReportsTopics({
+    category: "runtime",
+    title: "تست زنده تاپیک گزارشات",
+    detail: "ارتباط تاپیک گزارشات و باگ‌های ربات با موفقیت برقرار و تأیید شد.",
+    bypassCooldown: true,
+  });
+  res.status(outcome.sentCount > 0 ? 200 : 422).json({
+    ok: outcome.sentCount > 0,
+    ...outcome,
+  });
+});
+
+studioRouter.post("/telegram/forum/create-topic", requireFirebaseAdmin, async (req: FirebaseAuthRequest, res: Response) => {
+  const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
+  if (!isValidTelegramChatId(chatId)) {
+    res.status(422).json({ ok: false, error: "شناسه گروه تلگرام نامعتبر است." });
+    return;
+  }
+  const targetType: ForumTopicTargetType =
+    req.body?.targetType === "channel" || req.body?.targetType === "reports"
+      ? req.body.targetType
+      : "group";
+  const topicTitle = typeof req.body?.topicTitle === "string" ? req.body.topicTitle.trim() : "";
+  const groupName = typeof req.body?.groupName === "string" ? req.body.groupName.trim() : "";
+  const targetChannelId =
+    typeof req.body?.targetChannelId === "string" ? req.body.targetChannelId.trim() : undefined;
+
+  const outcome = await createSingleForumTopic({
+    chatId,
+    topicTitle,
+    targetType,
+    groupName,
+    targetChannelId,
+  });
+  res.status(outcome.ok ? 200 : 422).json(outcome);
+});
+
+studioRouter.post("/telegram/forum/edit-topic", requireFirebaseAdmin, async (req: FirebaseAuthRequest, res: Response) => {
+  const bindingId = typeof req.body?.bindingId === "string" ? req.body.bindingId.trim() : "";
+  const chatId = typeof req.body?.chatId === "string" ? req.body.chatId.trim() : "";
+  if (!isValidTelegramChatId(chatId)) {
+    res.status(422).json({ ok: false, error: "شناسه گروه تلگرام نامعتبر است." });
+    return;
+  }
+  const targetType: ForumTopicTargetType =
+    req.body?.targetType === "channel" || req.body?.targetType === "reports"
+      ? req.body.targetType
+      : "group";
+  const threadNum = Number(req.body?.threadId);
+  const threadId = Number.isFinite(threadNum) && threadNum >= 0 ? Math.floor(threadNum) : 0;
+  const topicTitle = typeof req.body?.topicTitle === "string" ? req.body.topicTitle.trim() : "";
+  const chatTitle = typeof req.body?.chatTitle === "string" ? req.body.chatTitle.trim() : "";
+  const groupName = typeof req.body?.groupName === "string" ? req.body.groupName.trim() : "";
+  const targetChannelId =
+    typeof req.body?.targetChannelId === "string" ? req.body.targetChannelId.trim() : undefined;
+  const renameInTelegram = req.body?.renameInTelegram === true;
+
+  const outcome = await editForumTopicAndBinding({
+    bindingId,
+    chatId,
+    chatTitle,
+    threadId,
+    topicTitle,
+    targetType,
+    groupName,
+    targetChannelId,
+    renameInTelegram,
+  });
+  res.status(outcome.ok ? 200 : 422).json(outcome);
 });
 
 // Publish a real message (and optional inline keyboard / domestic relays) to Telegram
@@ -1417,7 +1525,21 @@ studioRouter.post("/scheduler/jobs", requireFirebaseAuth, (req: FirebaseAuthRequ
 
   const delayNum = Number(req.body?.delayMinutes);
   const repeatNum = Number(req.body?.repeatIntervalMinutes);
+  const repeatEveryNum = Number(req.body?.repeatEvery);
+  const weekdayNum = Number(req.body?.scheduledWeekday);
+  const tzOffsetNum = Number(req.body?.timezoneOffsetMinutes);
   const maxRunsNum = Number(req.body?.maxRuns);
+
+  const rawRepeatUnit = req.body?.repeatUnit;
+  const repeatUnit: RepeatScheduleUnit | undefined =
+    rawRepeatUnit === "minutes" ||
+    rawRepeatUnit === "hours" ||
+    rawRepeatUnit === "days" ||
+    rawRepeatUnit === "weeks" ||
+    rawRepeatUnit === "daily_time" ||
+    rawRepeatUnit === "weekly_time"
+      ? rawRepeatUnit
+      : undefined;
 
   const created = createScheduledJob({
     workspaceId: typeof req.body?.workspaceId === "string" ? req.body.workspaceId.trim().slice(0, 64) : "default",
@@ -1431,6 +1553,11 @@ studioRouter.post("/scheduler/jobs", requireFirebaseAuth, (req: FirebaseAuthRequ
     delayMinutes: Number.isFinite(delayNum) ? delayNum : undefined,
     runAt: typeof req.body?.runAt === "string" ? req.body.runAt : undefined,
     repeatIntervalMinutes: Number.isFinite(repeatNum) ? repeatNum : undefined,
+    repeatUnit,
+    repeatEvery: Number.isFinite(repeatEveryNum) ? repeatEveryNum : undefined,
+    scheduledTime: typeof req.body?.scheduledTime === "string" ? req.body.scheduledTime.trim().slice(0, 8) : undefined,
+    scheduledWeekday: Number.isFinite(weekdayNum) ? weekdayNum : undefined,
+    timezoneOffsetMinutes: Number.isFinite(tzOffsetNum) ? tzOffsetNum : undefined,
     maxRuns: Number.isFinite(maxRunsNum) && maxRunsNum > 0 ? maxRunsNum : null,
   });
 
@@ -1530,6 +1657,16 @@ studioRouter.put("/bot-runtime/forum-bindings", requireFirebaseAdmin, (req: Fire
   }
   const saved = updateForumTopicBindings(req.body.bindings);
   res.json({ ok: true, bindings: saved });
+});
+
+studioRouter.post("/bot-runtime/routing-mode", requireFirebaseAdmin, (req: FirebaseAuthRequest, res: Response) => {
+  const rawMode = req.body?.mode;
+  if (rawMode !== "auto" && rawMode !== "ask" && rawMode !== "defaults" && rawMode !== "group") {
+    res.status(422).json({ ok: false, error: "حالت هدایت پیام معتبر نیست." });
+    return;
+  }
+  const saved = setDefaultRoutingMode(rawMode as TopicRoutingMode);
+  res.json({ ok: true, mode: saved });
 });
 
 studioRouter.post("/bot-runtime/reset", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {

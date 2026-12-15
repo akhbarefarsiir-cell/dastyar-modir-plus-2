@@ -10,6 +10,7 @@ import {
   type MenuScreenId,
   type SocialPlatformKey,
   type StudioConfig,
+  type TopicRoutingMode,
 } from "../shared/studio";
 import { PlatformAdminPanel } from "./components/PlatformAdminPanel";
 import { PublicLanding } from "./components/PublicLanding";
@@ -73,6 +74,7 @@ export const App: React.FC = () => {
     twitter: false,
     virasty: false,
   });
+  const [defaultRoutingMode, setDefaultRoutingMode] = useState<TopicRoutingMode>("auto");
 
   const [platform, setPlatform] = useState<PlatformSettingsDoc>({
     botName: defaults.botName,
@@ -120,10 +122,19 @@ export const App: React.FC = () => {
         if (res.ok) {
           const data = (await res.json()) as {
             configured?: boolean;
+            defaultRoutingMode?: TopicRoutingMode;
             relaysConfigured?: typeof relaysConfigured;
             socialConfigured?: typeof socialConfigured;
           };
           setBotConfigured(Boolean(data.configured));
+          if (
+            data.defaultRoutingMode === "auto" ||
+            data.defaultRoutingMode === "ask" ||
+            data.defaultRoutingMode === "defaults" ||
+            data.defaultRoutingMode === "group"
+          ) {
+            setDefaultRoutingMode(data.defaultRoutingMode);
+          }
           if (data.relaysConfigured) setRelaysConfigured(data.relaysConfigured);
           if (data.socialConfigured) setSocialConfigured(data.socialConfigured);
         }
@@ -174,6 +185,7 @@ export const App: React.FC = () => {
       adminMeta?: PlatformAdminMetaDoc;
       topicForumBindings?: ForumTopicBinding[];
       replaceForumBindings?: boolean;
+      defaultRoutingMode?: TopicRoutingMode;
     }): Promise<boolean> => {
       const p = override?.platform ?? platform;
       const sc = override?.screens ?? screens;
@@ -181,6 +193,7 @@ export const App: React.FC = () => {
       const chs = override?.channels ?? channels;
       const meta = override?.adminMeta ?? adminMeta;
       const bindings = override?.topicForumBindings ?? workspace?.topicForumBindings ?? [];
+      const routingMode = override?.defaultRoutingMode ?? defaultRoutingMode;
       const snapshot: StudioConfig & { replaceForumBindings?: boolean } = {
         ...createDefaultStudioConfig(),
         botName: p.botName,
@@ -194,6 +207,7 @@ export const App: React.FC = () => {
         defaultChannelSignature: workspace?.defaultSignature || p.defaultSignature,
         forceSubscriptionEnabled: p.forceSubscriptionEnabled,
         reportBackupEnabled: p.reportBackupEnabled,
+        defaultRoutingMode: routingMode,
         modules: p.modules,
         socialModules: p.socialModules ?? defaults.socialModules,
         forceSubChannels: fsub,
@@ -224,7 +238,7 @@ export const App: React.FC = () => {
         return false;
       }
     },
-    [platform, screens, forceSubChannels, channels, workspace, adminMeta]
+    [platform, screens, forceSubChannels, channels, workspace, adminMeta, defaultRoutingMode]
   );
 
   // Hydrate authenticated user's profile, workspace, channels, posts, and requests
@@ -301,8 +315,15 @@ export const App: React.FC = () => {
       try {
         const res = await fetch("/api/telegram/status");
         if (res.ok) {
-          const data = (await res.json()) as { channelsCount?: number };
-          if (isAdmin && data.channelsCount === 0 && channels.length > 0) {
+          const data = (await res.json()) as {
+            channelsCount?: number;
+            forumBindingsCount?: number;
+          };
+          if (
+            isAdmin &&
+            ((data.channelsCount === 0 && channels.length > 0) ||
+              (data.forumBindingsCount === 0 && (workspace.topicForumBindings?.length ?? 0) > 0))
+          ) {
             void syncRuntimeToServer();
             return;
           }
@@ -313,14 +334,10 @@ export const App: React.FC = () => {
             const bindData = (await bindRes.json()) as { bindings?: ForumTopicBinding[] };
             if (Array.isArray(bindData.bindings) && bindData.bindings.length > 0) {
               const current = workspace.topicForumBindings ?? [];
-              const seen = new Set(current.map((b) => `${b.chatId}:${b.threadId}`));
-              const additions = bindData.bindings.filter(
-                (b) => !seen.has(`${b.chatId}:${b.threadId}`)
-              );
-              if (additions.length > 0) {
-                const merged = [...current, ...additions].slice(0, 80);
-                setWorkspace((prev) => (prev ? { ...prev, topicForumBindings: merged } : prev));
-                void updateWorkspaceDoc(workspace.id, { topicForumBindings: merged }).catch(
+              if (!areForumBindingsEqual(bindData.bindings, current)) {
+                const nextBindings = bindData.bindings.slice(0, 80);
+                setWorkspace((prev) => (prev ? { ...prev, topicForumBindings: nextBindings } : prev));
+                void updateWorkspaceDoc(workspace.id, { topicForumBindings: nextBindings }).catch(
                   () => {}
                 );
               }
@@ -593,6 +610,16 @@ export const App: React.FC = () => {
                     });
                   }
                   return true;
+                }}
+                defaultRoutingMode={defaultRoutingMode}
+                onDefaultRoutingModeChange={async (mode) => {
+                  setDefaultRoutingMode(mode);
+                  if (isAdmin) {
+                    await authedFetch("/api/bot-runtime/routing-mode", {
+                      method: "POST",
+                      body: JSON.stringify({ mode }),
+                    }).catch(() => null);
+                  }
                 }}
               />
             )}

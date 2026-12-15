@@ -13,6 +13,7 @@ import {
   applyDefaultButtonIcons,
   CHANNEL_FONT_LABELS,
   collectChannelGroups,
+  computeNextRecurringRunMs,
   createDefaultChannel,
   createDefaultStudioConfig,
   DEFAULT_BOT_USERNAME,
@@ -21,6 +22,7 @@ import {
   DOMESTIC_MESSENGER_GUIDES,
   DOMESTIC_MESSENGERS,
   formatCaption,
+  formatScheduleRecurrenceLabel,
   getChannelsForGroup,
   groupButtonsByRow,
   isValidTelegramChatId,
@@ -31,6 +33,7 @@ import {
   normalizeRoutingKeywordList,
   normalizeTopicGroupList,
   normalizeTopicGroupName,
+  parseClockTime,
   QUEUE_MODE_LABELS,
   resolveWatermarkPosition,
   safeExternalUrl,
@@ -54,6 +57,7 @@ import {
   type MenuScreenId,
   type NamedRuleKey,
   type QueueMode,
+  type RepeatScheduleUnit,
   type ScheduleKind,
   type ScheduledPublishJobSummary,
   type SignaturePosition,
@@ -529,9 +533,17 @@ function sanitizeRuntimeConfig(cfg: StudioConfig): StudioConfig {
           };
         })
     : [];
+  const defaultRoutingMode: TopicRoutingMode =
+    cfg.defaultRoutingMode === "ask" ||
+    cfg.defaultRoutingMode === "defaults" ||
+    cfg.defaultRoutingMode === "group" ||
+    cfg.defaultRoutingMode === "auto"
+      ? cfg.defaultRoutingMode
+      : base.defaultRoutingMode ?? "auto";
   return {
     ...base,
     ...cfg,
+    defaultRoutingMode,
     socialModules: {
       ...base.socialModules!,
       ...(cfg.socialModules ?? {}),
@@ -617,6 +629,20 @@ export function updateForumTopicBindings(next: ForumTopicBinding[]): ForumTopicB
   runtimeConfig.topicForumBindings = sanitizeForumBindings(next);
   persistRuntimeConfig();
   return runtimeConfig.topicForumBindings;
+}
+
+export function getDefaultRoutingMode(): TopicRoutingMode {
+  return runtimeConfig.defaultRoutingMode || "auto";
+}
+
+export function setDefaultRoutingMode(mode: TopicRoutingMode): TopicRoutingMode {
+  const valid: TopicRoutingMode =
+    mode === "ask" || mode === "defaults" || mode === "group" || mode === "auto"
+      ? mode
+      : "auto";
+  runtimeConfig.defaultRoutingMode = valid;
+  persistRuntimeConfig();
+  return valid;
 }
 
 export function resetRuntimeConfig(): StudioConfig {
@@ -1726,23 +1752,47 @@ export async function testSocialConnection(options: {
 const reportNotifyCooldowns = new Map<string, number>();
 const REPORT_COOLDOWN_MS = 5 * 60 * 1000;
 
+export interface ReportNotifyResult {
+  targets: number;
+  sentCount: number;
+  errors: string[];
+}
+
 export async function notifyReportsTopics(options: {
   category: "publish" | "relay" | "polling" | "scheduler" | "runtime";
   title: string;
   detail: string;
-}): Promise<void> {
-  const { category, title, detail } = options;
+  bypassCooldown?: boolean;
+}): Promise<ReportNotifyResult> {
+  const { category, title, detail, bypassCooldown = false } = options;
   const reportBindings = getForumTopicBindings().filter((b) => b.targetType === "reports");
-  if (reportBindings.length === 0 || !settings.telegramBotToken.trim()) return;
+  if (reportBindings.length === 0) {
+    return {
+      targets: 0,
+      sentCount: 0,
+      errors: ["هیچ تاپیکی با نوع «گزارشات ربات» در اتصالات گروه ثبت نشده است."],
+    };
+  }
+  if (!settings.telegramBotToken.trim()) {
+    return {
+      targets: reportBindings.length,
+      sentCount: 0,
+      errors: ["توکن ربات تلگرام (TELEGRAM_BOT_TOKEN) روی سرور تنظیم نشده است."],
+    };
+  }
 
   const dedupeKey = `${category}:${title}:${detail.slice(0, 80)}`;
   const now = Date.now();
-  const lastAt = reportNotifyCooldowns.get(dedupeKey) ?? 0;
-  if (now - lastAt < REPORT_COOLDOWN_MS) return;
-  reportNotifyCooldowns.set(dedupeKey, now);
-  if (reportNotifyCooldowns.size > 120) {
-    const firstKey = reportNotifyCooldowns.keys().next().value;
-    if (firstKey) reportNotifyCooldowns.delete(firstKey);
+  if (!bypassCooldown) {
+    const lastAt = reportNotifyCooldowns.get(dedupeKey) ?? 0;
+    if (now - lastAt < REPORT_COOLDOWN_MS) {
+      return { targets: reportBindings.length, sentCount: 0, errors: [] };
+    }
+    reportNotifyCooldowns.set(dedupeKey, now);
+    if (reportNotifyCooldowns.size > 120) {
+      const firstKey = reportNotifyCooldowns.keys().next().value;
+      if (firstKey) reportNotifyCooldowns.delete(firstKey);
+    }
   }
 
   const timeStr = new Date().toLocaleString("fa-IR", {
@@ -1752,24 +1802,48 @@ export async function notifyReportsTopics(options: {
     day: "numeric",
   });
   const text = [
-    `🩺 <b>گزارش خطای ربات — ${escapeHtml(title)}</b>`,
+    `🩺 <b>گزارش ربات — ${escapeHtml(title)}</b>`,
     `• بخش: <code>${escapeHtml(category)}</code> · زمان: <b>${escapeHtml(timeStr)}</b>`,
     `• جزئیات: <code>${escapeHtml(detail.slice(0, 500))}</code>`,
   ].join("\n");
 
+  let sentCount = 0;
+  const errors: string[] = [];
   for (const b of reportBindings) {
-    await callTelegramApi(
+    const res = await callTelegramApi(
       "sendMessage",
       {
         chat_id: b.chatId,
         message_thread_id: b.threadId > 0 ? b.threadId : undefined,
         text,
         parse_mode: "HTML",
-        disable_notification: true,
+        disable_notification: !bypassCooldown,
       },
       8_000
-    ).catch(() => null);
+    ).catch((err) => ({
+      ok: false as const,
+      description: err instanceof Error ? err.message : "خطای شبکه",
+    }));
+
+    if (res.ok) {
+      sentCount += 1;
+    } else {
+      const rawErr = res.description || "ارسال به تاپیک گزارشات ناموفق بود";
+      const hint = /thread not found/i.test(rawErr)
+        ? " (شماره Thread ID این تاپیک در تلگرام وجود ندارد یا حذف شده است)"
+        : "";
+      const errMsg = `${b.chatTitle || b.chatId} (#${b.threadId}): ${rawErr}${hint}`;
+      errors.push(errMsg);
+      recordRuntimeEvent({
+        telegramUserId: 0,
+        username: "reports",
+        kind: "error",
+        summary: `خطا در ارسال به تاپیک گزارشات: ${errMsg}`,
+      });
+    }
   }
+
+  return { targets: reportBindings.length, sentCount, errors };
 }
 
 const PRESET_TOPIC_TITLES: Record<string, string> = {
@@ -2043,6 +2117,398 @@ export async function setupGroupForumTopics(options: {
   };
 }
 
+export interface InspectForumGroupResult {
+  ok: boolean;
+  error?: string;
+  chatId?: string;
+  chatTitle?: string;
+  chatType?: string;
+  isForum: boolean;
+  botUsername: string;
+  canReadAllGroupMessages: boolean;
+  botStatus: string;
+  isAdmin: boolean;
+  canManageTopics: boolean;
+  warnings: string[];
+  bindings: ForumTopicBinding[];
+}
+
+export async function inspectForumGroup(
+  targetChatId: string | number
+): Promise<InspectForumGroupResult> {
+  const cleanId = String(targetChatId).trim();
+  if (!settings.telegramBotToken.trim()) {
+    return {
+      ok: false,
+      error: "توکن ربات تلگرام (TELEGRAM_BOT_TOKEN) روی سرور تنظیم نشده است.",
+      isForum: false,
+      botUsername: runtimeConfig.botUsername,
+      canReadAllGroupMessages: false,
+      botStatus: "unknown",
+      isAdmin: false,
+      canManageTopics: false,
+      warnings: [],
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  const [meRes, chatRes] = await Promise.all([
+    callTelegramApi<{ id: number; username?: string; can_read_all_group_messages?: boolean }>("getMe"),
+    callTelegramApi<{ id: number; type?: string; title?: string; is_forum?: boolean }>("getChat", {
+      chat_id: cleanId,
+    }),
+  ]);
+
+  const botUsername = meRes.result?.username || runtimeConfig.botUsername;
+  const canReadAll = Boolean(meRes.result?.can_read_all_group_messages);
+
+  if (!chatRes.ok || !chatRes.result) {
+    return {
+      ok: false,
+      error:
+        chatRes.description ||
+        "گروه یافت نشد یا ربات عضو این گروه نیست. ابتدا ربات را به گروه اضافه و ادمین کنید.",
+      isForum: false,
+      botUsername,
+      canReadAllGroupMessages: canReadAll,
+      botStatus: "left",
+      isAdmin: false,
+      canManageTopics: false,
+      warnings: [],
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  const chat = chatRes.result;
+  const resolvedChatId = String(chat.id);
+  const isForum = Boolean(chat.is_forum);
+  let botStatus = "unknown";
+  let isAdmin = false;
+  let canManageTopics = false;
+
+  if (meRes.ok && meRes.result?.id) {
+    const memberRes = await callTelegramApi<{
+      status?: string;
+      can_manage_topics?: boolean;
+    }>("getChatMember", {
+      chat_id: chat.id,
+      user_id: meRes.result.id,
+    });
+    if (memberRes.ok && memberRes.result?.status) {
+      botStatus = memberRes.result.status;
+      isAdmin = botStatus === "administrator" || botStatus === "creator";
+      canManageTopics =
+        botStatus === "creator" ||
+        (botStatus === "administrator" && memberRes.result.can_manage_topics !== false);
+    }
+  }
+
+  const warnings: string[] = [];
+  if (chat.type !== "group" && chat.type !== "supergroup") {
+    warnings.push("این شناسه متعلق به گروه یا سوپرگروه نیست.");
+  }
+  if (!isForum) {
+    warnings.push("گزینه Topics (موضوعات) در تنظیمات این گروه تلگرام خاموش است.");
+  }
+  if (!isAdmin) {
+    warnings.push(
+      `ربات @${botUsername} در این گروه Admin نیست. اگر Privacy Mode ربات روشن باشد، تلگرام هیچ پیام یا عکس عادی داخل گروه را به ربات نمی‌فرستد!`
+    );
+  } else if (!canManageTopics) {
+    warnings.push("ربات ادمین است اما مجوز «Manage Topics» ندارد؛ ساخت یا ویرایش تاپیک‌ها کار نخواهد کرد.");
+  }
+  if (!canReadAll && !isAdmin) {
+    warnings.push(
+      "Privacy Mode ربات فعال است (can_read_all_group_messages=false). با ادمین کردن ربات در گروه این محدودیت برطرف می‌شود."
+    );
+  }
+
+  const groupBindings = getForumTopicBindings().filter(
+    (b) => String(b.chatId).trim() === resolvedChatId
+  );
+
+  return {
+    ok: true,
+    chatId: resolvedChatId,
+    chatTitle: chat.title || resolvedChatId,
+    chatType: chat.type || "supergroup",
+    isForum,
+    botUsername,
+    canReadAllGroupMessages: canReadAll,
+    botStatus,
+    isAdmin,
+    canManageTopics,
+    warnings,
+    bindings: groupBindings,
+  };
+}
+
+export async function testForumTopicBinding(options: {
+  chatId: string | number;
+  threadId?: number;
+  text?: string;
+}): Promise<{ ok: boolean; messageId?: number; error?: string }> {
+  const threadId = Number.isFinite(options.threadId)
+    ? Math.max(0, Math.floor(Number(options.threadId)))
+    : 0;
+  const binding = getForumTopicBindings().find(
+    (b) => String(b.chatId).trim() === String(options.chatId).trim() && Number(b.threadId || 0) === threadId
+  );
+  const body =
+    options.text?.trim() ||
+    [
+      "🧪 <b>تست اتصال زنده تاپیک با ربات</b>",
+      binding
+        ? `• تاپیک: <b>${escapeHtml(binding.topicTitle)}</b> (#${threadId})\n• اتصال فعلی: <b>${
+            binding.targetType === "reports"
+              ? "گزارشات ربات"
+              : binding.targetType === "channel"
+                ? `کانال مستقیم (${escapeHtml(binding.groupName)})`
+                : `دسته «${escapeHtml(binding.groupName)}»`
+          }</b>`
+        : `• تاپیک #${threadId}`,
+      "• این پیام صرفاً جهت اطمینان از سلامت ارسال ربات به این تاپیک است (به کانال‌ها ارسال نمی‌شود).",
+    ].join("\n");
+
+  const res = await callTelegramApi<{ message_id: number }>("sendMessage", {
+    chat_id: options.chatId,
+    message_thread_id: threadId > 0 ? threadId : undefined,
+    text: body,
+    parse_mode: "HTML",
+    disable_notification: true,
+  });
+
+  if (!res.ok || !res.result) {
+    const desc = res.description || "ارسال پیام به تاپیک ناموفق بود.";
+    const humanErr = /thread not found/i.test(desc)
+      ? `تاپیک #${threadId} در تلگرام یافت نشد یا حذف شده است. لطفاً شماره Thread ID صحیح را بررسی و ویرایش کنید (${desc}).`
+      : desc;
+    recordRuntimeEvent({
+      telegramUserId: 0,
+      username: "forum-test",
+      kind: "error",
+      summary: `تست تاپیک ${options.chatId}#${threadId}: ${humanErr}`,
+    });
+    return { ok: false, error: humanErr };
+  }
+
+  return { ok: true, messageId: res.result.message_id };
+}
+
+export async function createSingleForumTopic(options: {
+  chatId: string | number;
+  topicTitle: string;
+  targetType: ForumTopicTargetType;
+  groupName?: string;
+  targetChannelId?: string;
+}): Promise<{ ok: boolean; error?: string; binding?: ForumTopicBinding; bindings: ForumTopicBinding[] }> {
+  if (!settings.telegramBotToken.trim()) {
+    return {
+      ok: false,
+      error: "توکن ربات تلگرام (TELEGRAM_BOT_TOKEN) روی سرور تنظیم نشده است.",
+      bindings: getForumTopicBindings(),
+    };
+  }
+  const chatRes = await callTelegramApi<{
+    id: number;
+    type?: string;
+    title?: string;
+    is_forum?: boolean;
+  }>("getChat", { chat_id: options.chatId });
+
+  if (!chatRes.ok || !chatRes.result) {
+    return {
+      ok: false,
+      error: chatRes.description || "گروه در تلگرام یافت نشد یا ربات عضو آن نیست.",
+      bindings: getForumTopicBindings(),
+    };
+  }
+  if (!chatRes.result.is_forum) {
+    return {
+      ok: false,
+      error: "گزینه Topics (موضوعات) در این گروه روشن نیست.",
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  let groupName = normalizeTopicGroupName(options.groupName || "");
+  let targetChannelId = options.targetChannelId?.trim() || undefined;
+  if (options.targetType === "reports") {
+    groupName = "گزارشات ربات";
+    targetChannelId = undefined;
+  } else if (options.targetType === "channel") {
+    const ch = runtimeConfig.channels.find((c) => c.id === targetChannelId);
+    if (!ch && !groupName) {
+      return {
+        ok: false,
+        error: "کانال مقصد انتخاب‌شده در لیست کانال‌های ربات یافت نشد.",
+        bindings: getForumTopicBindings(),
+      };
+    }
+    if (ch) {
+      groupName = ch.name.slice(0, 40);
+      targetChannelId = ch.id;
+    }
+  } else if (!groupName) {
+    return {
+      ok: false,
+      error: "نام دسته موضوعی باید وارد شود.",
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  const cleanTitle =
+    options.topicTitle.trim().slice(0, 80) ||
+    (options.targetType === "reports"
+      ? "🩺 گزارشات و باگ‌های ربات"
+      : options.targetType === "channel"
+        ? `📣 ${groupName}`
+        : `📡 ارسال به کانال‌های ${groupName}`);
+
+  const createRes = await callTelegramApi<{ message_thread_id: number; name?: string }>(
+    "createForumTopic",
+    {
+      chat_id: chatRes.result.id,
+      name: cleanTitle.slice(0, 128),
+      icon_color: TOPIC_COLORS[getForumTopicBindings().length % TOPIC_COLORS.length],
+    }
+  );
+  if (!createRes.ok || !createRes.result?.message_thread_id) {
+    return {
+      ok: false,
+      error: createRes.description || "ساخت تاپیک در تلگرام ناموفق بود (دسترسی Manage Topics را چک کنید).",
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  const resolvedChatId = String(chatRes.result.id);
+  const resolvedChatTitle = (chatRes.result.title || resolvedChatId).slice(0, 100);
+  const threadId = createRes.result.message_thread_id;
+  const binding: ForumTopicBinding = {
+    id: `ft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+    chatId: resolvedChatId,
+    chatTitle: resolvedChatTitle,
+    threadId,
+    topicTitle: (createRes.result.name || cleanTitle).slice(0, 80),
+    groupName,
+    targetType: options.targetType,
+    ...(targetChannelId ? { targetChannelId } : {}),
+  };
+
+  const filtered = getForumTopicBindings().filter(
+    (b) => !(String(b.chatId) === resolvedChatId && Number(b.threadId || 0) === threadId)
+  );
+  runtimeConfig.topicForumBindings = sanitizeForumBindings([...filtered, binding]);
+  persistRuntimeConfig();
+
+  const welcomeText =
+    options.targetType === "reports"
+      ? "🩺 <b>تاپیک گزارشات و باگ‌های ربات متصل شد</b>\nخطاها و هشدارهای سیستم اینجا گزارش می‌شوند."
+      : options.targetType === "channel"
+        ? `📣 <b>تاپیک ارسال مستقیم به «${escapeHtml(groupName)}» فعال شد</b>\nهر پیام یا رسانه‌ای اینجا ارسال کنید مستقیم به همین کانال منتشر می‌شود.`
+        : `🏷 <b>تاپیک دسته «${escapeHtml(groupName)}» فعال شد</b>\nهر پیام یا رسانه‌ای اینجا بفرستید به همه کانال‌های عضو این دسته ارسال می‌شود.`;
+
+  await callTelegramApi("sendMessage", {
+    chat_id: chatRes.result.id,
+    message_thread_id: threadId,
+    text: welcomeText,
+    parse_mode: "HTML",
+    disable_notification: true,
+  }).catch(() => null);
+
+  return { ok: true, binding, bindings: runtimeConfig.topicForumBindings };
+}
+
+export async function editForumTopicAndBinding(options: {
+  bindingId: string;
+  chatId: string;
+  chatTitle?: string;
+  threadId: number;
+  topicTitle: string;
+  targetType: ForumTopicTargetType;
+  groupName?: string;
+  targetChannelId?: string;
+  renameInTelegram?: boolean;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  warning?: string;
+  binding?: ForumTopicBinding;
+  bindings: ForumTopicBinding[];
+}> {
+  const cleanChatId = options.chatId.trim();
+  const threadId = Number.isFinite(options.threadId)
+    ? Math.max(0, Math.floor(Number(options.threadId)))
+    : 0;
+  let groupName = normalizeTopicGroupName(options.groupName || "");
+  let targetChannelId = options.targetChannelId?.trim() || undefined;
+
+  if (options.targetType === "reports") {
+    groupName = "گزارشات ربات";
+    targetChannelId = undefined;
+  } else if (options.targetType === "channel") {
+    const ch = runtimeConfig.channels.find((c) => c.id === targetChannelId);
+    if (!ch && !groupName) {
+      return {
+        ok: false,
+        error: "کانال مقصد انتخاب‌شده در لیست کانال‌های ربات یافت نشد.",
+        bindings: getForumTopicBindings(),
+      };
+    }
+    if (ch) {
+      groupName = ch.name.slice(0, 40);
+      targetChannelId = ch.id;
+    }
+  } else if (!groupName) {
+    return {
+      ok: false,
+      error: "نام دسته موضوعی را وارد کنید.",
+      bindings: getForumTopicBindings(),
+    };
+  }
+
+  const cleanTopicTitle = (options.topicTitle.trim() || `تاپیک #${threadId}`).slice(0, 80);
+  let warning: string | undefined;
+
+  if (options.renameInTelegram && threadId > 0 && settings.telegramBotToken.trim()) {
+    const editRes = await callTelegramApi("editForumTopic", {
+      chat_id: cleanChatId,
+      message_thread_id: threadId,
+      name: cleanTopicTitle.slice(0, 128),
+    });
+    if (!editRes.ok && !/topic_not_modified/i.test(editRes.description || "")) {
+      warning = `نام داخل تلگرام تغییر نکرد: ${editRes.description || "خطای دسترسی Manage Topics"}`;
+    }
+  }
+
+  const updated: ForumTopicBinding = {
+    id: options.bindingId.trim() || `ft-${Date.now().toString(36)}`,
+    chatId: cleanChatId,
+    chatTitle: (options.chatTitle?.trim() || cleanChatId).slice(0, 100),
+    threadId,
+    topicTitle: cleanTopicTitle,
+    groupName,
+    targetType: options.targetType,
+    ...(targetChannelId ? { targetChannelId } : {}),
+  };
+
+  const current = getForumTopicBindings();
+  const exists = current.some((b) => b.id === updated.id);
+  const withoutCollision = current.filter(
+    (b) =>
+      b.id === updated.id ||
+      !(String(b.chatId).trim() === cleanChatId && Number(b.threadId || 0) === threadId)
+  );
+  const nextList = exists
+    ? withoutCollision.map((b) => (b.id === updated.id ? updated : b))
+    : [...withoutCollision, updated];
+
+  runtimeConfig.topicForumBindings = sanitizeForumBindings(nextList);
+  persistRuntimeConfig();
+
+  return { ok: true, warning, binding: updated, bindings: runtimeConfig.topicForumBindings };
+}
+
 // ---------------------------------------------------------------------------
 // Persistent Delayed, Scheduled & Recurring Post Scheduler
 // ---------------------------------------------------------------------------
@@ -2106,6 +2572,11 @@ export function createScheduledJob(input: {
   delayMinutes?: number;
   runAt?: string;
   repeatIntervalMinutes?: number;
+  repeatUnit?: RepeatScheduleUnit;
+  repeatEvery?: number;
+  scheduledTime?: string;
+  scheduledWeekday?: number;
+  timezoneOffsetMinutes?: number;
   maxRuns?: number | null;
   telegramChatId?: number;
 }): { ok: boolean; job?: ScheduledPublishJobSummary; error?: string } {
@@ -2143,6 +2614,11 @@ export function createScheduledJob(input: {
   let nextRunMs = Date.now() + 60_000;
   let delayMinutes: number | undefined;
   let repeatIntervalMinutes: number | undefined;
+  let repeatUnit: RepeatScheduleUnit | undefined;
+  let repeatEvery: number | undefined;
+  let scheduledTime: string | undefined;
+  let scheduledWeekday: number | undefined;
+  let timezoneOffsetMinutes: number | undefined;
 
   if (input.kind === "delay") {
     delayMinutes = Math.max(1, Math.min(43_200, Math.round(input.delayMinutes ?? 10)));
@@ -2154,15 +2630,75 @@ export function createScheduledJob(input: {
     }
     nextRunMs = parsed;
   } else {
-    repeatIntervalMinutes = Math.max(
+    repeatUnit =
+      input.repeatUnit === "hours" ||
+      input.repeatUnit === "days" ||
+      input.repeatUnit === "weeks" ||
+      input.repeatUnit === "daily_time" ||
+      input.repeatUnit === "weekly_time" ||
+      input.repeatUnit === "minutes"
+        ? input.repeatUnit
+        : "minutes";
+
+    const fallbackInterval = Math.max(
       1,
-      Math.min(43_200, Math.round(input.repeatIntervalMinutes ?? 60))
+      Math.min(525_600, Math.round(input.repeatIntervalMinutes ?? 60))
     );
-    const initialDelay =
-      typeof input.delayMinutes === "number" && input.delayMinutes >= 0
-        ? Math.min(43_200, Math.round(input.delayMinutes))
-        : repeatIntervalMinutes;
-    nextRunMs = Date.now() + Math.max(1, initialDelay) * 60_000;
+    repeatEvery =
+      typeof input.repeatEvery === "number" && Number.isFinite(input.repeatEvery) && input.repeatEvery >= 1
+        ? Math.min(repeatUnit === "minutes" ? 43_200 : 365, Math.round(input.repeatEvery))
+        : repeatUnit === "minutes"
+          ? fallbackInterval
+          : 1;
+
+    if (repeatUnit === "minutes") {
+      repeatIntervalMinutes = repeatEvery;
+    } else if (repeatUnit === "hours") {
+      repeatIntervalMinutes = repeatEvery * 60;
+    } else if (repeatUnit === "days") {
+      repeatIntervalMinutes = repeatEvery * 1440;
+    } else if (repeatUnit === "weeks") {
+      repeatIntervalMinutes = repeatEvery * 10_080;
+    } else if (repeatUnit === "daily_time") {
+      repeatIntervalMinutes = 1440;
+    } else {
+      repeatIntervalMinutes = 10_080;
+    }
+
+    if (repeatUnit === "daily_time" || repeatUnit === "weekly_time") {
+      const parsedClock = parseClockTime(input.scheduledTime || "09:00");
+      scheduledTime = parsedClock
+        ? `${String(parsedClock.hour).padStart(2, "0")}:${String(parsedClock.minute).padStart(2, "0")}`
+        : "09:00";
+    }
+    if (repeatUnit === "weekly_time") {
+      const wd = Number(input.scheduledWeekday);
+      scheduledWeekday = Number.isInteger(wd) && wd >= 0 && wd <= 6 ? wd : 6;
+    }
+    timezoneOffsetMinutes =
+      typeof input.timezoneOffsetMinutes === "number" &&
+      Number.isFinite(input.timezoneOffsetMinutes) &&
+      Math.abs(input.timezoneOffsetMinutes) <= 840
+        ? Math.round(input.timezoneOffsetMinutes)
+        : 210;
+
+    if (
+      repeatUnit === "minutes" &&
+      typeof input.delayMinutes === "number" &&
+      input.delayMinutes > 0
+    ) {
+      nextRunMs = Date.now() + Math.min(43_200, Math.round(input.delayMinutes)) * 60_000;
+    } else {
+      nextRunMs = computeNextRecurringRunMs({
+        repeatUnit,
+        repeatEvery,
+        repeatIntervalMinutes,
+        scheduledTime,
+        scheduledWeekday,
+        timezoneOffsetMinutes,
+        fromMs: Date.now(),
+      });
+    }
   }
 
   const job: ScheduledJobRecord = {
@@ -2178,6 +2714,11 @@ export function createScheduledJob(input: {
     kind: input.kind,
     delayMinutes,
     repeatIntervalMinutes,
+    repeatUnit,
+    repeatEvery,
+    scheduledTime,
+    scheduledWeekday,
+    timezoneOffsetMinutes,
     nextRunAt: new Date(nextRunMs).toISOString(),
     lastRunAt: null,
     runCount: 0,
@@ -2204,8 +2745,11 @@ export function toggleScheduledJob(id: string, paused?: boolean): ScheduledPubli
   const job = scheduledJobs.find((j) => j.id === id);
   if (!job) return null;
   job.paused = typeof paused === "boolean" ? paused : !job.paused;
-  if (!job.paused && Date.parse(job.nextRunAt) < Date.now() && job.repeatIntervalMinutes) {
-    job.nextRunAt = new Date(Date.now() + 30_000).toISOString();
+  if (!job.paused && Date.parse(job.nextRunAt) < Date.now() && (job.repeatIntervalMinutes || job.repeatUnit)) {
+    job.nextRunAt =
+      job.repeatUnit === "daily_time" || job.repeatUnit === "weekly_time"
+        ? new Date(computeNextRecurringRunMs({ ...job, fromMs: Date.now() })).toISOString()
+        : new Date(Date.now() + 30_000).toISOString();
   }
   persistScheduledJobs();
   const { telegramChatId: _omit, ...summary } = job;
@@ -2289,12 +2833,12 @@ async function executeScheduledJob(job: ScheduledJobRecord): Promise<void> {
   job.runCount += 1;
   job.lastStatus = `${okCount}/${targets.length} کانال منتشر شد`;
 
-  if (job.kind === "recurring" && job.repeatIntervalMinutes) {
+  if (job.kind === "recurring" && (job.repeatIntervalMinutes || job.repeatUnit)) {
     if (job.maxRuns && job.runCount >= job.maxRuns) {
       job.paused = true;
       job.lastStatus += " (تکمیل شد)";
     } else {
-      job.nextRunAt = new Date(Date.now() + job.repeatIntervalMinutes * 60_000).toISOString();
+      job.nextRunAt = new Date(computeNextRecurringRunMs({ ...job, fromMs: Date.now() })).toISOString();
     }
   } else {
     job.paused = true;
@@ -2995,7 +3539,15 @@ async function isAuthorizedGroupSender(
     chat_id: chatId,
     user_id: userId,
   });
-  if (!res.ok || !res.result?.status) return false;
+  if (!res.ok || !res.result?.status) {
+    recordRuntimeEvent({
+      telegramUserId: userId,
+      username: String(userId),
+      kind: "error",
+      summary: `بررسی دسترسی ادمین در گروه (${chatId}): ${res.description || "ناموفق"}`,
+    });
+    return false;
+  }
   return res.result.status === "administrator" || res.result.status === "creator";
 }
 
@@ -3501,9 +4053,9 @@ async function sendSchedulerMenu(chatId: number): Promise<void> {
           });
           const modeLabel =
             j.kind === "recurring"
-              ? `🔁 هر ${j.repeatIntervalMinutes} دقیقه`
-              : `⏱ با تاخیر`;
-          return `${j.paused ? "⏸" : "▶️"} <b>${escapeHtml(j.channelNames.join("، "))}</b> (${modeLabel})\n   موعد: <b>${escapeHtml(nextStr)}</b> · اجرا: ${j.runCount} بار · <i>${escapeHtml(j.rawText.slice(0, 38))}</i>`;
+              ? `🔁 ${formatScheduleRecurrenceLabel(j)}`
+              : `⏱ ${formatScheduleRecurrenceLabel(j)}`;
+          return `${j.paused ? "⏸" : "▶️"} <b>${escapeHtml(j.channelNames.join("، "))}</b> (${escapeHtml(modeLabel)})\n   موعد: <b>${escapeHtml(nextStr)}</b> · اجرا: ${j.runCount} بار · <i>${escapeHtml(j.rawText.slice(0, 38))}</i>`;
         })
       : ["هنوز هیچ پیام زمان‌بندی‌شده‌ای در صف نیست."];
 
@@ -5299,7 +5851,6 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     // Ignore unknown slash commands in groups
     if (text.startsWith("/")) return;
 
-    // Check if this chatId + threadId (or topicTitle) is bound to a topic group / direct channel / reports topic
     const forumMatch = matchTopicRouting({
       rawText: text,
       channels: runtimeConfig.channels,
@@ -5308,6 +5859,20 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       threadId,
       topicTitle: incomingTopicTitle,
     });
+
+    if (
+      Boolean(msg?.chat?.is_forum) ||
+      getForumTopicBindings().some((b) => String(b.chatId).trim() === String(chatId).trim())
+    ) {
+      recordRuntimeEvent({
+        telegramUserId: userId,
+        username,
+        kind: "message",
+        summary: `پیام گروه ${chatId} تاپیک #${threadId}${
+          forumMatch.forumBinding ? ` (${forumMatch.forumBinding.topicTitle})` : " (بدون اتصال)"
+        }`,
+      });
+    }
 
     if (forumMatch.source !== "forum_topic") {
       if (!(await isAuthorizedGroupSender(chatId, userId, msg))) {
@@ -5380,6 +5945,19 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
       return;
     }
     if (!(await isAuthorizedGroupSender(chatId, userId, msg))) {
+      const authWarnKey = `auth:${chatId}:${userId}`;
+      const now = Date.now();
+      if (now - (unboundTopicPromptCooldowns.get(authWarnKey) ?? 0) > 180_000) {
+        unboundTopicPromptCooldowns.set(authWarnKey, now);
+        await callTelegramApi("sendMessage", {
+          chat_id: chatId,
+          message_thread_id: threadId > 0 ? threadId : undefined,
+          reply_to_message_id: msg?.message_id,
+          allow_sending_without_reply: true,
+          text: `⛔ فرستنده (${escapeHtml(username)}) ادمین گروه یا مدیر ثبت‌شده ربات نیست؛ برای انتشار از این تاپیک باید ادمین گروه باشید یا شناسه <code>${userId}</code> در پنل مدیریت ثبت شود.`,
+          parse_mode: "HTML",
+        });
+      }
       return;
     }
     if (forumMatch.channels.length === 0) {
@@ -5426,7 +6004,7 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     workspaceName: runtimeConfig.workspaceName,
     selectedChannelId: runtimeConfig.channels[0]?.id ?? null,
     pendingAction: null,
-    routingMode: "defaults",
+    routingMode: runtimeConfig.defaultRoutingMode || "auto",
   };
   sessions.set(userId, session);
 
@@ -5975,7 +6553,8 @@ async function processTelegramUpdate(update: TelegramUpdate): Promise<void> {
     channels: runtimeConfig.channels,
     forumBindings: getForumTopicBindings(),
   });
-  const routingMode: TopicRoutingMode = session.routingMode || "defaults";
+  const routingMode: TopicRoutingMode =
+    session.routingMode || runtimeConfig.defaultRoutingMode || "auto";
   const allGroups = collectChannelGroups(runtimeConfig.channels);
 
   let effectiveText = text;

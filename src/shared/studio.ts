@@ -18,6 +18,13 @@ export type ExtendedMessengerKey = MessengerKey | SocialPlatformKey;
 export type RemovalScope = "line" | "match";
 export type QueueMode = "IMMEDIATE" | "SCHEDULED" | "RECURRING" | "DRAFT";
 export type ScheduleKind = "delay" | "once" | "recurring";
+export type RepeatScheduleUnit =
+  | "minutes"
+  | "hours"
+  | "days"
+  | "weeks"
+  | "daily_time"
+  | "weekly_time";
 export type WatermarkPosition =
   | "bottom-right"
   | "bottom-left"
@@ -174,6 +181,11 @@ export interface ScheduledPublishJobSummary {
   kind: ScheduleKind;
   delayMinutes?: number;
   repeatIntervalMinutes?: number;
+  repeatUnit?: RepeatScheduleUnit;
+  repeatEvery?: number;
+  scheduledTime?: string;
+  scheduledWeekday?: number;
+  timezoneOffsetMinutes?: number;
   nextRunAt: string;
   lastRunAt?: string | null;
   runCount: number;
@@ -181,6 +193,126 @@ export interface ScheduledPublishJobSummary {
   paused: boolean;
   lastStatus?: string;
   createdAt: string;
+}
+
+export const PERSIAN_WEEKDAYS: Array<{ value: number; label: string }> = [
+  { value: 6, label: "شنبه" },
+  { value: 0, label: "یکشنبه" },
+  { value: 1, label: "دوشنبه" },
+  { value: 2, label: "سه‌شنبه" },
+  { value: 3, label: "چهارشنبه" },
+  { value: 4, label: "پنج‌شنبه" },
+  { value: 5, label: "جمعه" },
+];
+
+export const REPEAT_UNIT_LABELS: Record<RepeatScheduleUnit, string> = {
+  minutes: "هر چند دقیقه",
+  hours: "هر چند ساعت",
+  days: "هر چند روز",
+  weeks: "هر چند هفته",
+  daily_time: "روزانه در ساعت مشخص",
+  weekly_time: "هفتگی در روز و ساعت مشخص",
+};
+
+export function parseClockTime(raw?: string): { hour: number; minute: number } {
+  const m = /^(\d{1,2}):(\d{1,2})$/.exec((raw || "").trim());
+  const hour = m ? Math.max(0, Math.min(23, Number(m[1]))) : 9;
+  const minute = m ? Math.max(0, Math.min(59, Number(m[2]))) : 0;
+  return { hour, minute };
+}
+
+export function computeNextRecurringRunMs(options: {
+  repeatUnit?: RepeatScheduleUnit;
+  repeatEvery?: number;
+  repeatIntervalMinutes?: number;
+  scheduledTime?: string;
+  scheduledWeekday?: number;
+  timezoneOffsetMinutes?: number;
+  fromMs?: number;
+}): number {
+  const fromMs = options.fromMs ?? Date.now();
+  const unit: RepeatScheduleUnit = options.repeatUnit ?? "minutes";
+  const every = Math.max(1, Math.round(options.repeatEvery ?? options.repeatIntervalMinutes ?? 60));
+  const tzOffsetMin = Number.isFinite(options.timezoneOffsetMinutes)
+    ? Math.max(-720, Math.min(840, Math.round(options.timezoneOffsetMinutes!)))
+    : 210; // Asia/Tehran +03:30 default
+  const tzOffsetMs = tzOffsetMin * 60_000;
+
+  if (unit === "minutes") {
+    return fromMs + Math.min(525_600, every) * 60_000;
+  }
+  if (unit === "hours") {
+    return fromMs + Math.min(8760, every) * 3_600_000;
+  }
+  if (unit === "days") {
+    return fromMs + Math.min(365, every) * 86_400_000;
+  }
+  if (unit === "weeks") {
+    return fromMs + Math.min(52, every) * 7 * 86_400_000;
+  }
+
+  const { hour, minute } = parseClockTime(options.scheduledTime);
+  const shifted = new Date(fromMs + tzOffsetMs);
+  const candidate = new Date(
+    Date.UTC(
+      shifted.getUTCFullYear(),
+      shifted.getUTCMonth(),
+      shifted.getUTCDate(),
+      hour,
+      minute,
+      0,
+      0
+    )
+  );
+
+  if (unit === "daily_time") {
+    if (candidate.getTime() <= shifted.getTime() + 15_000) {
+      candidate.setUTCDate(candidate.getUTCDate() + 1);
+    }
+    return candidate.getTime() - tzOffsetMs;
+  }
+
+  // weekly_time: scheduledWeekday is JS weekday 0 (Sun) .. 6 (Sat)
+  const targetDay =
+    typeof options.scheduledWeekday === "number" &&
+    options.scheduledWeekday >= 0 &&
+    options.scheduledWeekday <= 6
+      ? Math.round(options.scheduledWeekday)
+      : 6; // Saturday default
+  const currentDay = candidate.getUTCDay();
+  let diffDays = (targetDay - currentDay + 7) % 7;
+  if (diffDays === 0 && candidate.getTime() <= shifted.getTime() + 15_000) {
+    diffDays = 7;
+  }
+  candidate.setUTCDate(candidate.getUTCDate() + diffDays);
+  return candidate.getTime() - tzOffsetMs;
+}
+
+export function formatScheduleRecurrenceLabel(job: Pick<
+  ScheduledPublishJobSummary,
+  "kind" | "delayMinutes" | "repeatUnit" | "repeatEvery" | "repeatIntervalMinutes" | "scheduledTime" | "scheduledWeekday"
+>): string {
+  if (job.kind === "delay") {
+    return `با تاخیر ${job.delayMinutes ?? 15} دقیقه`;
+  }
+  if (job.kind === "once") {
+    return "زمان مشخص (یک‌بار)";
+  }
+  const unit = job.repeatUnit ?? "minutes";
+  const every = Math.max(1, job.repeatEvery ?? job.repeatIntervalMinutes ?? 60);
+  if (unit === "daily_time") {
+    return `هر روز ساعت ${job.scheduledTime || "09:00"}`;
+  }
+  if (unit === "weekly_time") {
+    const wdLabel = PERSIAN_WEEKDAYS.find((w) => w.value === (job.scheduledWeekday ?? 6))?.label ?? "شنبه";
+    return `هر ${wdLabel} ساعت ${job.scheduledTime || "09:00"}`;
+  }
+  if (unit === "weeks") return `هر ${every} هفته`;
+  if (unit === "days") return `هر ${every} روز`;
+  if (unit === "hours") return `هر ${every} ساعت`;
+  if (every >= 1440 && every % 1440 === 0) return `هر ${every / 1440} روز`;
+  if (every >= 60 && every % 60 === 0) return `هر ${every / 60} ساعت`;
+  return `هر ${every} دقیقه`;
 }
 
 export interface ForceSubChannel {
@@ -235,6 +367,7 @@ export interface StudioConfig {
   forceSubChannels: ForceSubChannel[];
   channels: ChannelConfig[];
   topicForumBindings?: ForumTopicBinding[];
+  defaultRoutingMode?: TopicRoutingMode;
   screens: Record<MenuScreenId, MenuScreenConfig>;
   sampleCaption: string;
   includeSamplePhoto: boolean;
@@ -803,6 +936,7 @@ export function createDefaultStudioConfig(): StudioConfig {
     ],
     channels: [],
     topicForumBindings: [],
+    defaultRoutingMode: "auto",
     screens: {
       force_sub: {
         id: "force_sub",
