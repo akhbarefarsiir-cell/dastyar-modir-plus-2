@@ -1,0 +1,46 @@
+{
+  "slug": "domestic-transfer-bot",
+  "owner": "akhbarefarsiir-cell",
+  "repo": "domestic-messenger-transfer-bot",
+  "branch": "main",
+  "project_dir": "/opt/domestic-messenger-transfer-bot",
+  "help_page": "help/18-استقرار-خودکار-CI-CD.md",
+  "workflow": ".github/workflows/tests.yml",
+  "test_job": "test",
+  "app_fa": "ربات",
+  "pages": {
+    "install": ["۰۴ — نصب بدون Docker", "04-نصب-بدون-داکر-سرور-لینوکسی.md"],
+    "update": ["۰۷ — به‌روزرسانی", "07-بروزرسانی-ربات.md"],
+    "logs": ["۰۶", "06-لاگ-و-بررسی-سلامت.md"],
+    "github_access": ["۰۱", "01-دسترسی-به-گیت‌هاب-بدون-یوزرنیم-پسورد.md"],
+    "security": ["۱۳", "13-نکات-امنیتی.md"],
+    "move_server": ["۱۵", "15-انتقال-به-سرور-جدید.md"],
+    "next": ["۰۸ — بکاپ و بازیابی", "08-بکاپ-و-بازیابی.md"]
+  },
+  "variants": [
+    {
+      "id": "systemd",
+      "label": "نصب بدون Docker (`install.sh` + systemd)",
+      "when": "اگر ربات را با `install.sh` نصب کرده‌اید (سرویس `domestic-transfer-bot` در systemd). بعد از گرفتن کد، همان `install.sh` را اجرا می‌کند: کتابخانه‌های جدید را نصب و سرویس را ری‌استارت می‌کند.",
+      "steps": [{"run": "{dir}/install.sh", "sudo": true}],
+      "units": ["domestic-transfer-bot"],
+      "health": {"path": "/api/v1/health", "port_env": "API_PORT", "default_port": 8080},
+      "verify": [
+        {"cmd": "systemctl is-active domestic-transfer-bot", "expect": "یک خط: `active`."},
+        {"cmd": "curl -s http://127.0.0.1:8080/api/v1/health; echo", "expect": "یک خط که با `{\"ok\":true` شروع می‌شود (اگر `API_PORT` را عوض کرده‌اید، همان عدد را به‌جای `8080` بگذارید)."}
+      ]
+    },
+    {
+      "id": "docker",
+      "label": "نصب با Docker",
+      "when": "اگر ربات را با `docker compose` نصب کرده‌اید. بعد از گرفتن کد کانتینر را دوباره می‌سازد و تا ۲ دقیقه منتظر پاسخ سالم از `/api/v1/health` می‌ماند (پورت را خودش از `API_PORT` در `.env` می‌خواند).",
+      "steps": [{"run": "docker compose -f {dir}/docker-compose.yml up -d --build", "sudo": true}],
+      "health": {"path": "/api/v1/health", "port_env": "API_PORT", "default_port": 8080},
+      "verify": [
+        {"cmd": "sudo docker compose -f /opt/domestic-messenger-transfer-bot/docker-compose.yml ps", "expect": "ردیف کانتینر ربات با وضعیت `Up` یا `healthy`."},
+        {"cmd": "curl -s http://127.0.0.1:8080/api/v1/health; echo", "expect": "یک خط که با `{\"ok\":true` شروع می‌شود."}
+      ]
+    }
+  ],
+  "real_check": "در تلگرام به ربات `/start` بفرستید؛ باید منو بیاید (صفحه‌ی [۰۶ — لاگ و سلامت](06-لاگ-و-بررسی-سلامت.md))."
+}
