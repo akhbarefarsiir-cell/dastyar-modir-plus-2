@@ -1,0 +1,1011 @@
+syntax = "proto3";
+package proto;
+import "GroupChangeMemberRights.proto";
+
+option java_package = "net.iGap.proto";
+option java_outer_classname = "ProtoGlobal";
+
+enum Gender {
+    UNKNOWN = 0;
+    MALE = 1;
+    FEMALE = 2;
+}
+
+enum Device {
+    UNKNOWN_DEVICE = 0;
+    PC = 1;
+    TABLET = 2;
+    MOBILE = 3;
+}
+
+enum Platform {
+    UNKNOWN_PLATFORM = 0;
+    ANDROID = 1;
+    IOS = 2;
+    MAC_OS = 3;
+    WINDOWS = 4;
+    LINUX = 5;
+    BLACK_BERRY = 6;
+}
+
+enum Language {
+    EN_US = 0;
+    FA_IR = 1;
+}
+
+enum RoomMessageType {
+    TEXT = 0;
+    IMAGE = 1;
+    IMAGE_TEXT = 2;
+    VIDEO = 3;
+    VIDEO_TEXT = 4;
+    AUDIO = 5;
+    AUDIO_TEXT = 6;
+    VOICE = 7;
+    GIF = 8;
+    GIF_TEXT = 14;
+    FILE = 9;
+    FILE_TEXT = 10;
+    LOCATION = 11;
+    LOG = 12;
+    CONTACT = 13;
+    WALLET = 15;
+    STICKER = 16;
+    STORY = 17;
+    STORY_REPLY = 18;
+    CARD_TO_CARD = 19;
+    BOT = 20;
+}
+
+enum RoomMessageStatus {
+    FAILED = 0;
+    SENDING = 1;
+    SENT = 2;
+    DELIVERED = 3;
+    SEEN = 4;
+    LISTENED = 5;
+}
+
+enum RoomMessageReaction {
+    THUMBS_UP = 0;
+    THUMBS_DOWN = 1;
+}
+
+enum SearchType {
+    SEARCH_ALL_TYPES = 0;
+    SEARCH_IMAGE = 1;
+    SEARCH_VIDEO = 2;
+    SEARCH_AUDIO = 3;
+    SEARCH_FILE = 4;
+    SEARCH_VOICE = 5;
+    SEARCH_GIF = 6;
+    SEARCH_CONTACT = 7;
+    SEARCH_MEDIA = 8; // video & image & gif
+    SEARCH_LINK = 9;
+}
+
+// This enum is exactly copy of 'Group.Role' and 'Channel.Role'. This action has been did because of same usage of this enum in another classes.
+enum MemberRole {
+    MEMBER = 0;
+    MODERATOR = 1 [deprecated = true];
+    ADMIN = 2;
+    OWNER = 3;
+}
+
+message RoomMessageLocation {
+    double lat = 1;
+    double lon = 2;
+}
+
+message RoomMessageLog {
+    enum Type {
+        USER_JOINED = 0;
+        USER_DELETED = 1;
+        ROOM_CREATED = 2;
+        MEMBER_ADDED = 3;
+        MEMBER_KICKED = 4;
+        MEMBER_LEFT = 5;
+        ROOM_CONVERTED_TO_PUBLIC = 6;
+        ROOM_CONVERTED_TO_PRIVATE = 7;
+        MEMBER_JOINED_BY_INVITE_LINK = 8;
+        ROOM_DELETED = 9;
+        VOICE_CALL = 10;
+        VIDEO_CALL = 11;
+        MISSED_SCREEN_SHARE = 12;
+        MISSED_SECRET_CHAT = 13;
+        PINNED_MESSAGE = 14;
+        CHANGE_PHONE_NUMBER = 15;
+    }
+    Type type = 1;
+
+    enum ExtraType {
+        NO_EXTRA = 0;
+        TARGET_USER = 1;
+        TARGET_MESSAGE = 2;
+    }
+    ExtraType extra_type = 2;
+
+    message Target {
+        uint64 user_id = 1 [jstype=JS_STRING];
+        uint64 message_id = 2 [jstype=JS_STRING];
+    }
+    Target target = 3;
+    uint64 author_user_id = 4 [jstype=JS_STRING];
+
+    message CallDetail {
+        uint32 call_status = 1;
+        uint32 duration = 2;
+    }
+    CallDetail call_detail = 5;
+}
+message RoomMessageContact {
+    string first_name = 1;
+    string last_name = 2;
+    string nickname = 3;
+    repeated string phone = 4;
+    repeated string email = 5;
+
+    message ContactInfo {
+        string phone = 1;
+        uint64 user_id = 2 [jstype=JS_STRING];
+    }
+    repeated ContactInfo contact_info = 6;
+}
+
+message RoomMessageWallet {
+    enum Type {
+        MONEY_TRANSFER = 0;
+        PAYMENT = 1;
+        CARD_TO_CARD = 2;
+        TOPUP = 3;
+        BILL = 4;
+    }
+    Type type = 1;
+
+    message MoneyTransfer {
+        uint64 from_user_id = 1 [jstype=JS_STRING];
+        uint64 to_user_id = 2 [jstype=JS_STRING];
+        uint64 amount = 3 [jstype=JS_STRING];
+        int64 trace_number = 4;
+        int64 invoice_number = 5;
+        uint32 pay_time = 6;
+        string description = 7;
+        string card_number = 8;
+        int64 rrn = 9;
+    }
+    MoneyTransfer money_transfer = 2;
+
+    message CardToCard {
+        uint64 from_user_id = 1 [jstype=JS_STRING];
+        uint64 to_user_id = 2 [jstype=JS_STRING];
+        uint64 order_id = 3 [jstype=JS_STRING];
+        string token = 4;
+        uint64 amount = 5 [jstype=JS_STRING];
+        string source_card_number = 6;
+        string dest_card_number = 7;
+        uint32 request_time = 8;
+        string rrn = 9;
+        string trace_number = 10;
+        string bankName = 11;
+        string destBankName = 12;
+        string cardOwnerName = 13;
+        bool status = 14;
+    }
+    CardToCard card_to_card = 3;
+
+    message Topup {
+        enum Type {
+            IRANCELL_PREPAID = 0;
+            IRANCELL_WOW = 1;
+            IRANCELL_WIMAX = 2;
+            IRANCELL_POSTPAID = 3;
+            MCI = 4;
+            RIGHTEL = 5;
+        }
+
+        uint64 from_user_id = 1 [jstype=JS_STRING];
+        uint64 order_id = 2 [jstype=JS_STRING];
+        string my_token = 3;
+        uint64 token = 4 [jstype=JS_STRING];
+        uint64 amount = 5 [jstype=JS_STRING];
+        string requester_mobile_number = 6;
+        string charge_mobile_number = 7;
+        Type topup_type = 8;
+        string card_number = 9;
+        string merchant_name = 10;
+        uint64 terminal_no = 11 [jstype=JS_STRING];
+        uint64 rrn = 12 [jstype=JS_STRING];
+        uint64 trace_number = 13 [jstype=JS_STRING];
+        uint32 request_time = 14;
+        bool status = 15;
+        string status_description = 16;
+    }
+    Topup topup = 4;
+
+    message Bill {
+        uint64 from_user_id = 1 [jstype=JS_STRING];
+        uint64 order_id = 2 [jstype=JS_STRING];
+        string my_token = 3;
+        uint64 token = 4 [jstype=JS_STRING];
+        uint64 amount = 5 [jstype=JS_STRING];
+        string pay_id = 6;
+        string bill_id = 7;
+        string bill_type = 8;
+        string card_number = 9;
+        string merchant_name = 10;
+        uint64 terminal_no = 11 [jstype=JS_STRING];
+        uint64 rrn = 12 [jstype=JS_STRING];
+        uint64 trace_number = 13 [jstype=JS_STRING];
+        uint32 request_time = 14;
+        bool status = 15;
+        string status_description = 16;
+    }
+    Bill bill = 5;
+}
+
+message RoomMessageForwardFrom {
+    uint64 room_id = 1 [jstype=JS_STRING];
+    uint64 message_id = 2 [jstype=JS_STRING];
+    uint64 document_id = 3 [jstype=JS_STRING];
+    string forward_from = 4;
+}
+
+message RoomMessageStory {
+    enum Status {
+        ACTIVE = 0;
+        EXPIRED = 1;
+        PRIVATE = 2;
+        DELETED = 3;
+    }
+    Status status = 1;
+    Story story = 2;
+}
+
+message RoomMessageStoryReply {
+    uint64 story_id = 1 [jstype=JS_STRING];
+    string caption = 2;
+}
+
+message RoomMessageStoryForward {
+    uint64 story_id = 1 [jstype=JS_STRING];
+}
+
+message Story {
+    uint64 id = 1 [jstype=JS_STRING];
+    string file_token = 2;
+    File file_details = 3;
+    enum Type {
+        STORY = 0;
+        LIVE = 1;
+    }
+    Type type = 4;
+    uint64 user_id = 5 [jstype=JS_STRING];
+    uint64 room_id = 6 [jstype=JS_STRING];
+    string caption = 7;
+    string link = 8;
+    uint32 created_at = 9;
+    uint32 end_at = 10;
+    bool seen = 11;
+    bool duplicated = 12;
+    Originator originator = 13;
+    uint32 views = 14;
+}
+
+enum Originator {
+    USER = 0;
+    ROOM = 1;
+}
+
+message RegisteredUser {
+    uint64 id = 1 [jstype=JS_STRING];
+    string username = 2;
+    uint64 phone = 3 [jstype=JS_STRING];
+    string first_name = 4;
+    string last_name = 5;
+    string display_name = 6;
+    string initials = 7;
+    string color = 8;
+    enum Status {
+        LONG_TIME_AGO = 0;
+        LAST_MONTH = 1;
+        LAST_WEEK = 2;
+        ONLINE = 3;
+        EXACTLY = 4;
+        RECENTLY = 5;
+        SUPPORT = 6;
+        SERVICE_NOTIFICATIONS = 7;
+    }
+    Status status = 9;
+    uint32 last_seen = 10;
+    uint32 avatar_count = 11;
+    Avatar avatar = 12;
+    bool mutual = 13;
+    bool deleted = 14;
+    string cache_id = 15;
+    string bio = 16;
+    bool verified = 17;
+    bool bot = 18;
+    bool mxb_enable = 19;
+    string email = 20;
+    string author_hash = 21;
+}
+
+enum ClientAction {
+    CANCEL = 0;
+    TYPING = 1;
+    SENDING_IMAGE = 2;
+    CAPTURING_IMAGE = 3;
+    SENDING_VIDEO = 4;
+    CAPTURING_VIDEO = 5;
+    SENDING_AUDIO = 6;
+    RECORDING_VOICE = 7;
+    SENDING_VOICE = 8;
+    SENDING_DOCUMENT = 9;
+    SENDING_GIF = 10;
+    SENDING_FILE = 11;
+    SENDING_LOCATION = 12;
+    CHOOSING_CONTACT = 13;
+    PAINTING = 14;
+}
+
+message Avatar {
+    uint64 id = 1 [jstype=JS_STRING];
+    File file = 2;
+    uint64 owner_id = 3 [jstype=JS_STRING];
+}
+
+enum RoomType {
+    CHAT = 0;
+    PRIVATE_GROUP = 1;
+    PUBLIC_GROUP = 2;
+    PRIVATE_CHANNEL = 3;
+    PUBLIC_CHANNEL = 4;
+}
+
+message RoomMessage {
+    uint64 room_id = 26;
+    uint64 message_id = 1 [jstype=JS_STRING];
+    uint64 message_version = 2 [jstype=JS_STRING];
+    RoomMessageStatus status = 3;
+    uint64 status_version = 4 [jstype=JS_STRING];
+    RoomMessageType message_type = 5;
+    string message = 6;
+    File attachment = 7;
+
+    message Author {
+        string hash = 1;
+
+        message User {
+            uint64 user_id = 1 [jstype=JS_STRING];
+            string cache_id = 2;
+        }
+        User user = 2;
+
+        message Room {
+            uint64 room_id = 1 [jstype=JS_STRING];
+        }
+        Room room = 3;
+
+        message ForwardFrom {
+            string title = 1;
+        }
+        ForwardFrom forward = 4;
+    }
+    Author author = 8;
+
+    RoomMessageLocation location = 9;
+    RoomMessageLog log = 10;
+    RoomMessageContact contact = 11;
+    RoomMessageWallet wallet = 22;
+    bool edited = 12;
+    uint32 create_time = 13;
+    uint32 update_time = 14;
+    bool deleted = 15;
+
+    RoomMessage forward_from = 16;
+    RoomMessage reply_to = 17;
+    RoomMessageStory story = 25;
+
+    uint64 previous_message_id = 18 [jstype=JS_STRING];
+    uint64 random_id = 21 [jstype=JS_STRING];
+
+    uint32 additional_type = 23;
+    string additional_data = 24;
+
+    enum ExtraType {
+        NO_EXTRA = 0;
+        CHANNEL_EXTRA = 1;
+    }
+
+    ExtraType extra_type = 19;
+
+    message ChannelExtra {
+        string signature = 1;
+        string views_label = 2;
+        string thumbs_up_label = 3;
+        string thumbs_down_label = 4;
+    }
+    ChannelExtra channel_extra = 20;
+    uint64 document_id = 27;
+    uint64 version_document_id = 28;
+
+    message GroupExtra {
+        Mention mentions = 1;
+    }
+    GroupExtra group_extra = 29;
+    RoomMessageSticker sticker = 30;
+    RoomMessageCardToCard card_to_card = 31;
+    repeated RoomMessageBotActionList bot_action_lists = 32;
+    TextSigns text_signs = 33;
+}
+
+message RoomDraft {
+    string message = 1;
+    uint64 reply_to = 2 [jstype=JS_STRING];
+    uint32 draft_time = 3;
+}
+
+enum RoomMute {
+    UNMUTE = 0;
+    MUTE = 1;
+}
+
+message Room {
+    uint64 id = 1 [jstype=JS_STRING];
+    enum Type {
+        CHAT = 0;
+        GROUP = 1;
+        CHANNEL = 2;
+    }
+    Type type = 2;
+    string title = 3;
+    string initials = 4;
+    string color = 5;
+    uint32 unread_count = 6;
+    RoomMessage last_message = 7;
+    bool read_only = 8;
+    bool is_participant = 9;
+    RoomDraft draft = 10;
+    RoomMessage first_unread_message = 14;
+    RoomMute room_mute = 15;
+    uint64 pin_id = 16 [jstype=JS_STRING];
+    RoomMessage pinned_message = 17;
+    uint32 priority = 18;
+
+    ChatRoom chat_room_extra = 11;
+    GroupRoom group_room_extra = 12;
+    ChannelRoom channel_room_extra = 13;
+
+    uint32 app_id = 19;
+    RoomAccess permission = 20;
+    bool pay = 21;
+}
+
+message MxbRoom {
+    uint64 id = 1 [jstype=JS_STRING];
+    enum Type {
+        GROUP = 0;
+        CHANNEL = 1;
+    }
+    Type type = 2;
+
+    enum RoomPrivacy {
+        PRIVATE = 0;
+        PUBLIC = 1;
+    }
+    RoomPrivacy privacy = 3;
+
+    string title = 4;
+    repeated uint64 admins = 5;
+    uint64 owner_id = 6;
+    string avatar  = 7; //base64 avatar image
+    string description = 8;
+    string username = 9;
+    repeated uint32 listeners = 10;
+    bool is_global = 11;
+    bool pay = 21;
+}
+
+message ChatRoom {
+    RegisteredUser peer = 1;
+    BotInfo botInfo = 2;
+}
+
+message GroupRoom {
+    enum Type {
+        PRIVATE_ROOM = 0;
+        PUBLIC_ROOM = 1;
+    }
+    Type type = 1;
+
+    enum Role {
+        MEMBER = 0;
+        MODERATOR = 1;
+        ADMIN = 2;
+        OWNER = 3;
+    }
+    Role role = 2;
+
+    uint32 participants_count = 3;
+    string participants_count_label = 4;
+    uint32 participants_count_limit = 5;
+    string participants_count_limit_label = 6;
+    string description = 7;
+    uint32 avatar_count = 8;
+    Avatar avatar = 9;
+
+    message PrivateExtra {
+        string invite_link = 1;
+        string invite_token = 2;
+    }
+    PrivateExtra private_extra = 10;
+
+    message PublicExtra {
+        string username = 1;
+    }
+    PublicExtra public_extra = 11;
+    GroupChangeMemberRights.MemberRights room_rights = 12;
+    repeated uint64 mention_message_ids = 13;
+}
+
+message ChannelRoom {
+    enum Type {
+        PRIVATE_ROOM = 0;
+        PUBLIC_ROOM = 1;
+    }
+    Type type = 1;
+
+    enum Role {
+        MEMBER = 0;
+        MODERATOR = 1;
+        ADMIN = 2;
+        OWNER = 3;
+    }
+    Role role = 2;
+    uint32 participants_count = 3;
+    string participants_count_label = 4;
+    string description = 5;
+    uint32 avatar_count = 6;
+    Avatar avatar = 7;
+
+    message PrivateExtra {
+        string invite_link = 1;
+        string invite_token = 2;
+    }
+    PrivateExtra private_extra = 8;
+
+    message PublicExtra {
+        string username = 1;
+    }
+    PublicExtra public_extra = 9;
+
+    bool signature = 10;
+    uint64 seen_id = 11 [jstype=JS_STRING];
+    bool verified = 12;
+    bool reaction_status = 13;
+}
+
+message Thumbnail {
+    int64 size = 1;
+    int32 width = 2;
+    int32 height = 3;
+    string cache_id = 4;
+    string name = 5;
+    string mime = 6;
+}
+
+message Waveform {
+
+    repeated Data data = 1;
+
+    message Data {
+        float pos = 1;
+        float neg = 2;
+    }
+}
+
+message File {
+    string token = 1;
+    string name = 2;
+    int64 size = 3;
+    Thumbnail large_thumbnail = 4;
+    Thumbnail small_thumbnail = 5;
+    Thumbnail waveform_thumbnail = 6;
+    int32 width = 7;
+    int32 height = 8;
+    double duration = 9;
+    string cache_id = 10;
+    string mime = 11;
+    string public_url = 12;
+    Waveform waveform = 13;
+}
+
+
+enum PrivacyType {
+    USER_STATUS = 0;
+    AVATAR = 1;
+    GROUP_INVITE = 2;
+    CHANNEL_INVITE = 3;
+    VOICE_CALLING = 4;
+    VIDEO_CALLING = 5;
+    SCREEN_SHARING = 6;
+    SECRET_CHAT = 7;
+}
+
+
+enum PrivacyLevel {
+    ALLOW_ALL = 0;
+    DENY_ALL = 1;
+    ALLOW_CONTACTS = 2;
+}
+
+message PostMessageRights {
+    bool send_text = 1;
+    bool send_media = 3;
+    bool send_gif = 4;
+    bool send_sticker= 5;
+    bool send_link = 6;
+}
+
+message RoomAccess {
+    bool modify_room = 1;
+    PostMessageRights post_message = 2;
+    bool edit_message = 3;
+    bool delete_message = 4;
+    bool pin_message = 5;
+    bool add_member = 6;
+    bool ban_member = 7;
+    bool get_member = 8;
+    bool add_admin = 9;
+    bool add_story = 10;
+    bool delete_story = 11;
+    bool show_story_views = 12;
+}
+
+message Wallpaper {
+    File file = 1;
+    string color = 2;
+}
+
+message Pagination {
+    uint32 offset = 1;
+    uint32 limit = 2;
+}
+
+message Favorite {
+    string name = 1;
+    string textcolor = 2;
+    string bgcolor = 3;
+    string value = 4;
+    string image = 5;
+}
+
+message DiscoveryField {
+    string imageurl = 1;
+    string value = 2;
+
+    enum ButtonActionType {
+        NONE = 0;
+        JOIN_LINK = 1;
+        BOT_ACTION = 2;
+        USERNAME_LINK = 3;
+        WEB_LINK = 4;
+        WEB_VIEW_LINK = 5;
+        STREAM_PLAY = 6;
+        PAY_BY_WALLET = 7;
+        PAY_DIRECT = 8;
+        REQUEST_PHONE = 9;
+        REQUEST_LOCATION = 10;
+        SHOW_ALERT = 11;
+        PAGE = 12;
+        FINANCIAL_MENU = 13;
+        BILL_MENU = 14;
+        TRAFFIC_BILL_MENU = 15;
+        MOBILE_BILL_MENU = 16;
+        PHONE_BILL_MENU = 17;
+        TOPUP_MENU = 18;
+        WALLET_MENU = 19;
+        NEARBY_MENU = 20;
+        CALL = 21;
+        STICKER_SHOP = 22;
+        IVAND = 23;
+        IVANDQR = 24;
+        IVANDLIST = 25;
+        IVANDSCORE = 26;
+        CARD_TO_CARD = 27;
+        FAVORITE_CHANNEL = 28;
+        MUSIC = 29;
+        CHARITY = 30;
+        FUN_SERVICE = 31;
+        VIRTUAL_MONEY = 32;
+        CITY_SERVICE = 33;
+        POLL = 34;
+        INTERNET_PACKAGE_MENU = 35;
+        FINANCIAL_HISTORY = 36;
+        INVITE_FRIEND = 37;
+        NEWS = 38;
+        ELECTRIC_BILL_MENU = 39;
+        BLOCKCHAIN = 40;
+        PARSLAND = 41;
+        POLL_RESULT = 42;
+        VIRTUAL_GIFT_CARD = 43;
+        NEWS_DETAIL = 44;
+        QRPAY = 45;
+    }
+
+    ButtonActionType actiontype = 3;
+    uint32 orderid = 4;
+    uint32 id = 5;
+    string param = 6;
+    bool agreement = 7;
+    bool refresh = 8;
+    string agreementSlug = 9;
+}
+
+message Discovery {
+
+    enum DiscoveryModel {
+        MODEL1 = 0;
+        MODEL2 = 1;
+        MODEL3 = 2;
+        MODEL4 = 3;
+        MODEL5 = 4;
+        MODEL6 = 5;
+        MODEL7 = 6;
+        MODEL8 = 7;
+        MODEL9 = 8;
+        MODEL10 = 9;
+        MODEL11 = 10;
+    }
+    DiscoveryModel model = 1;
+    string scale = 2;
+    repeated DiscoveryField discoveryfields = 3;
+}
+
+message PollField {
+    string imageurl = 1;
+    uint32 orderid = 2;
+    uint32 id = 3;
+    bool clicked = 4;
+    uint64 sum = 5 [jstype=JS_STRING];
+    bool clickable = 6;
+    string label = 7;
+}
+
+message Poll {
+    Discovery.DiscoveryModel model = 1;
+    string scale = 2;
+    uint32 max = 3;
+    repeated PollField pollfields = 4;
+}
+
+message IVandActivity {
+    string title = 1;
+    int32 score = 2;
+    uint32 time = 3;
+}
+
+message MplSale {
+    uint64 invoice_number = 1 [jstype=JS_STRING];
+    uint64 from_user_id = 2 [jstype=JS_STRING];
+    uint64 amount = 3 [jstype=JS_STRING];
+    int64 trace_number = 4;
+    uint32 pay_time = 5;
+    string description = 6;
+    string card_number = 7;
+    int64 rrn = 8;
+    enum Status {
+        PENDING_VERIFY = 0;
+        SUCCESS = 1;
+        FAILED = 2;
+        REVERSED = 3;
+    }
+    Status status = 9;
+}
+
+message MplTransaction {
+    uint64 order_id = 1 [jstype=JS_STRING];
+    string token = 2;
+    uint32 pay_time = 3;
+    enum Type {
+        NONE = 0;
+        BILL = 1;
+        TOPUP = 2;
+        SALES = 3;
+        CARD_TO_CARD = 4;
+    }
+    Type type = 4;
+
+    message Bill {
+        string BillId = 1;
+        string PayId = 2;
+        string BillType = 3;
+        uint32 Status = 4;
+        uint64 Amount = 5 [jstype=JS_STRING];
+        string CardNumber = 6;
+        string MerchantName = 7;
+        uint64 OrderId = 8 [jstype=JS_STRING];
+        uint64 RequestDateTime = 9 [jstype=JS_STRING];
+        uint64 RRN = 10 [jstype=JS_STRING];
+        string StatusDescription = 11;
+        uint32 TerminalNo = 12;
+        uint32 TraceNo = 13;
+    }
+    Bill bill = 5;
+
+    message Topup {
+        uint64 RequesterMobileNumber = 1 [jstype=JS_STRING];
+        uint64 ChargeMobileNumber = 2 [jstype=JS_STRING];
+        uint32 TopupType = 3;
+        uint32 Status = 4;
+        uint64 Amount = 5 [jstype=JS_STRING];
+        string CardNumber = 6;
+        string MerchantName = 7;
+        uint64 OrderId = 8 [jstype=JS_STRING];
+        uint64 RequestDateTime = 9 [jstype=JS_STRING];
+        uint64 RRN = 10 [jstype=JS_STRING];
+        string StatusDescription = 11;
+        uint32 TerminalNo = 12;
+        uint32 TraceNo = 13;
+    }
+    Topup topup = 6;
+
+    message Sales {
+        uint32 Status = 1;
+        uint64 Amount = 2 [jstype=JS_STRING];
+        string CardNumber = 3;
+        string MerchantName = 4;
+        uint64 OrderId = 5 [jstype=JS_STRING];
+        uint64 RequestDateTime = 6 [jstype=JS_STRING];
+        uint64 RRN = 7 [jstype=JS_STRING];
+        string StatusDescription = 8;
+        uint32 TerminalNo = 9;
+        uint32 TraceNo = 10;
+    }
+    Sales sales = 7;
+
+    message CardToCard {
+        uint32 Status = 1;
+        uint64 Amount = 2 [jstype=JS_STRING];
+        string SourceCardNumber = 3;
+        string DestCardNumber = 4;
+        string BankName = 5;
+        string DestBankName = 6;
+        string CardOwnerName = 7;
+        uint64 OrderId = 8 [jstype=JS_STRING];
+        uint64 RequestDateTime = 9 [jstype=JS_STRING];
+        uint64 RRN = 10 [jstype=JS_STRING];
+        string StatusDescription = 11;
+        uint32 TraceNo = 13;
+    }
+    CardToCard cardtocard = 8;
+}
+
+message BotInfo {
+
+    uint64 id = 1;
+    string welcomeMessage = 2;
+
+    message BotAction {
+        string key = 1;
+        string value = 2;
+    }
+
+    repeated BotAction actions = 3;
+}
+
+message Mention {
+    repeated uint64 userIds = 1;
+}
+
+message RoomMessageSticker {
+
+    enum StickerTypeEnum {
+        STICKER = 0;
+        GIFT_STICKER = 1;
+        MOTION_STICKER = 2;
+    }
+    StickerTypeEnum type = 1;
+
+    string message = 2;
+    string id = 3;
+    string name = 4;
+    string path = 5;
+    string token = 6;
+    string group_id = 7;
+    string file_name = 8;
+    int64 file_size = 9;
+    string gift_id = 10;
+    int64 gift_amount = 11;
+    bool is_favorite = 12;
+    int32 sort = 13;
+    int64 ref_id = 14;
+    repeated string tags = 15;
+}
+
+message RoomMessageCardToCard {
+    string message = 1;
+    string label = 2;
+    string image_url = 3;
+    string action_type = 4;
+    string card_number = 5;
+    int64 amount = 6;
+    int64 user_id = 7;
+}
+
+message RoomMessageBotAction {
+
+    enum BotActionEnum {
+        NONE = 0;
+        JOIN_LINK = 1;
+        BOT_ACTION = 2;
+        USERNAME_LINK = 3;
+        WEB_LINK = 4;
+        WEBVIEW_LINK = 5;
+        STREAM_PLAY = 6;
+        PAY_BY_WALLET = 7;
+        PAY_DIRECT = 8;
+        REQUEST_PHONE = 9;
+        REQUEST_LOCATION = 10;
+        SHOW_ALERT = 11;
+        PAGE = 12;
+        FINANCIAL_MENU = 13;
+        BILL_MENU = 14;
+        TRAFFIC_BILL_MENU = 15;
+        MOBILE_BILL_MENU = 16;
+        PHONE_BILL_MENU = 17;
+        TOPUP_MENU = 18;
+        WALLET_MENU = 19;
+        NEARBY_MENU = 20;
+        CALL = 21;
+        STICKER_SHOP = 22;
+        IVAN = 23;
+        IVANQR = 24;
+        IVANDLIST = 25;
+        IVANDSCORE = 26;
+        CARD_TO_CARD = 27;
+    }
+    BotActionEnum action = 1;
+    string label = 2;
+    string value = 3;
+}
+
+message RoomMessageBotActionList {
+    repeated RoomMessageBotAction actions = 1;
+}
+
+message TextSigns {
+
+    message TextSign {
+        enum Type {
+            UNKNOWN = 0;
+            IGAP_DEEP_LINK = 1;
+            IGAP_LINK = 2;
+            WEB_LINK = 3;
+            BOT_COMMAND = 4;
+            IGAP_RESOLVE = 5;
+            DIGIT_LINK = 6;
+            MENTION = 7;
+            HASHTAG = 8;
+            BOLD = 9;
+            ITALIC = 10;
+            UNDERLINE = 11;
+            STRIKE = 12;
+            SPOILER = 13;
+            EMAIL = 14;
+            PHONE = 15;
+            BANK_CARD = 16;
+            TEXT_URL = 17;
+            CODE = 18;
+            MENTION_NAME = 19;
+        }
+
+        Type type = 1;
+        int32 start_index = 2;
+        int32 end_index = 3;
+        string link = 4;
+        int64 user_id = 5;
+    }
+
+    repeated TextSign text_sign = 1;
+}
