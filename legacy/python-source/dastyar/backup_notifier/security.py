@@ -1,21 +1,33 @@
 """Access control for the confidential backup-notifier bot.
 
-This allow-list is intentionally independent from `dastyar.bootstrap`'s
-`GUARANTEED_SUPER_ADMIN_TELEGRAM_IDS` (which seeds the *product* bot's
-`PlatformAdmin` table and is editable afterwards from inside that bot's
-admin panel). Deliberately duplicated, not imported: who can pull a full
-source-code archive of the server must never change as a side effect of
-someone editing admin roles in the other bot's panel. Changing this list
-is itself a security-sensitive action and should be done here, on
-purpose, by touching this file.
+The allow-list is configured only through the private environment variable
+BACKUP_NOTIFIER_ALLOWED_TELEGRAM_USER_IDS (comma-separated numeric IDs).
+No personal Telegram identifiers are stored in this public source tree.
 
-Every handler in `bot.py` MUST check `is_allowed()` before doing anything
-observable (registering a subscriber, replying, sending a file). Anyone
-else — even if they send `/start` — gets silently ignored: no reply, no
-error, nothing that would confirm this bot exists or does anything.
+Every handler in bot.py MUST check is_allowed() before doing anything
+observable. An empty or invalid allow-list denies access to everyone.
 """
 
-ALLOWED_TELEGRAM_USER_IDS: frozenset[int] = frozenset({72298130, 6429828952})
+import os
+
+
+def _load_allowed_ids() -> frozenset[int]:
+    raw = os.getenv("BACKUP_NOTIFIER_ALLOWED_TELEGRAM_USER_IDS", "")
+    values: set[int] = set()
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            value = int(item)
+        except ValueError:
+            continue
+        if value > 0:
+            values.add(value)
+    return frozenset(values)
+
+
+ALLOWED_TELEGRAM_USER_IDS = _load_allowed_ids()
 
 
 def is_allowed(telegram_user_id: int | None) -> bool:
