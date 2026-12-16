@@ -573,6 +573,7 @@ export interface StudioConfig {
   forceSubChannels: ForceSubChannel[];
   channels: ChannelConfig[];
   topicForumBindings?: ForumTopicBinding[];
+  topicCategories?: string[];
   defaultRoutingMode?: TopicRoutingMode;
   screens: Record<MenuScreenId, MenuScreenConfig>;
   sampleCaption: string;
@@ -1150,6 +1151,7 @@ export function createDefaultStudioConfig(): StudioConfig {
     ],
     channels: [],
     topicForumBindings: [],
+    topicCategories: [...DEFAULT_TOPIC_GROUP_PRESETS],
     defaultRoutingMode: "auto",
     screens: {
       force_sub: {
@@ -1854,6 +1856,23 @@ export function normalizeTopicGroupList(list: unknown): string[] {
     seen.add(key);
     out.push(clean);
     if (out.length >= 10) break;
+  }
+  return out;
+}
+
+export function normalizeTopicCategoryRegistry(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const clean = normalizeTopicGroupName(item);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 30) break;
   }
   return out;
 }

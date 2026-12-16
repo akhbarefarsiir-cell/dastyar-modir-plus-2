@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   collectChannelGroups,
   DEFAULT_TOPIC_GROUP_PRESETS,
@@ -26,6 +26,7 @@ import {
   matchTopicRouting,
   normalizeRoutingKeywordList,
   normalizeTelegramChatIdInput,
+  normalizeTopicCategoryRegistry,
   normalizeTopicGroupList,
   normalizeTopicGroupName,
   TOPIC_GROUP_KEYWORD_PRESETS,
@@ -45,6 +46,7 @@ import {
 
 type StoredChannel = ChannelConfig & { verifiedTitle: string };
 const CUSTOM_KEYWORD_BANK_STORAGE_KEY = "dastyar_custom_keyword_bank_v1";
+const CUSTOM_CATEGORY_KEYWORDS_STORAGE_KEY = "dastyar_custom_category_keywords_v1";
 
 interface SmartRoutingPanelProps {
   botUsername: string;
@@ -59,6 +61,11 @@ interface SmartRoutingPanelProps {
   ) => void | Promise<boolean>;
   defaultSignature: string;
   botConfigured: boolean;
+  topicCategories: string[];
+  onTopicCategoriesChange: (
+    next: string[],
+    options?: { nextChannels?: StoredChannel[]; nextBindings?: ForumTopicBinding[] }
+  ) => Promise<boolean> | void;
   topicForumBindings: ForumTopicBinding[];
   onForumBindingsChange: (next: ForumTopicBinding[]) => Promise<boolean> | void;
   defaultRoutingMode?: TopicRoutingMode;
@@ -101,6 +108,8 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
   onChannelsChange,
   defaultSignature,
   botConfigured,
+  topicCategories,
+  onTopicCategoriesChange,
   topicForumBindings,
   onForumBindingsChange,
   defaultRoutingMode = "auto",
@@ -111,6 +120,16 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
     () => activeChannel ?? channels[0] ?? null,
     [activeChannel, channels]
   );
+
+  // Workspace-level topic category registry editor state
+  const [newCategoryInput, setNewCategoryInput] = useState("");
+  const [editingCategoryName, setEditingCategoryName] = useState<string | null>(null);
+  const [editingCategoryDraft, setEditingCategoryDraft] = useState("");
+  const [categoryRegistrySaving, setCategoryRegistrySaving] = useState(false);
+  const [categoryRegistryNotice, setCategoryRegistryNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   // Per-channel category + keyword editor state
   const [channelGroupsDraft, setChannelGroupsDraft] = useState<string[]>(
@@ -142,6 +161,25 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
         : [];
     } catch {
       return [];
+    }
+  });
+  const [customCategoryKeywords, setCustomCategoryKeywords] = useState<Record<string, string[]>>(() => {
+    try {
+      const raw = window.localStorage.getItem(CUSTOM_CATEGORY_KEYWORDS_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object") return {};
+      const clean: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (Array.isArray(v)) {
+          clean[k] = v
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .slice(0, 40);
+        }
+      }
+      return clean;
+    } catch {
+      return {};
     }
   });
 
@@ -247,11 +285,18 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
     renameInTelegram: boolean;
   } | null>(null);
 
+  const prevSelectedChannelIdRef = useRef<string | null>(selectedChannel?.id ?? null);
+
   useEffect(() => {
+    const nextId = selectedChannel?.id ?? null;
+    const idChanged = prevSelectedChannelIdRef.current !== nextId;
+    prevSelectedChannelIdRef.current = nextId;
     setChannelGroupsDraft(normalizeTopicGroupList(selectedChannel?.topicGroups));
     setKeywordsInput((selectedChannel?.routingKeywords ?? []).join("، "));
-    setCustomGroupInput("");
-    setChannelRoutingNotice(null);
+    if (idChanged) {
+      setCustomGroupInput("");
+      setChannelRoutingNotice(null);
+    }
   }, [selectedChannel]);
 
   useEffect(() => {
@@ -261,6 +306,17 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
       // Ignore storage quota issues.
     }
   }, [customKeywordBank]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        CUSTOM_CATEGORY_KEYWORDS_STORAGE_KEY,
+        JSON.stringify(customCategoryKeywords)
+      );
+    } catch {
+      // Ignore storage quota issues.
+    }
+  }, [customCategoryKeywords]);
 
   useEffect(() => {
     const initial: Record<string, string[]> = {};
@@ -299,9 +355,14 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
     }
   }, [manualBindTargetType, manualBindGroupName, channels]);
 
+  const normalizedTopicCategories = useMemo(
+    () => normalizeTopicCategoryRegistry(topicCategories),
+    [topicCategories]
+  );
+
   const availableGroupOptions = useMemo(() => {
     const set = new Map<string, string>();
-    for (const preset of DEFAULT_TOPIC_GROUP_PRESETS) {
+    for (const preset of normalizedTopicCategories) {
       set.set(preset.toLowerCase(), preset);
     }
     for (const summary of collectChannelGroups(channels)) {
@@ -323,7 +384,7 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
       }
     }
     return Array.from(set.values());
-  }, [channels, channelGroupsDraft, matrixGroupEdits, topicForumBindings]);
+  }, [normalizedTopicCategories, channels, channelGroupsDraft, matrixGroupEdits, topicForumBindings]);
 
   const liveChannelsSnapshot = useMemo(() => {
     return channels.map((c) => {
@@ -385,7 +446,181 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
     }
   };
 
-  const handleAddCustomGroup = () => {
+  const handleCreateWorkspaceCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = normalizeTopicGroupName(newCategoryInput);
+    if (!clean) {
+      setCategoryRegistryNotice({ ok: false, text: "نام دسته‌بندی موضوعی را وارد کنید." });
+      return;
+    }
+    if (normalizedTopicCategories.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+      setCategoryRegistryNotice({ ok: false, text: `دسته «${clean}» از قبل در فهرست وجود دارد.` });
+      return;
+    }
+    if (normalizedTopicCategories.length >= 30) {
+      setCategoryRegistryNotice({
+        ok: false,
+        text: "سقف ۳۰ دسته‌بندی موضوعی پر شده است؛ ابتدا یکی را حذف یا ویرایش کنید.",
+      });
+      return;
+    }
+    const nextCategories = normalizeTopicCategoryRegistry([...normalizedTopicCategories, clean]);
+    setCategoryRegistrySaving(true);
+    setCategoryRegistryNotice(null);
+    try {
+      await onTopicCategoriesChange(nextCategories);
+      setNewCategoryInput("");
+      setCategoryRegistryNotice({
+        ok: true,
+        text: `دسته‌بندی «${clean}» اضافه و ذخیره شد. اکنون می‌توانید کانال‌ها را عضو آن کنید.`,
+      });
+    } catch (err) {
+      setCategoryRegistryNotice({
+        ok: false,
+        text: formatFirestoreErrorMessage(err, "خطا هنگام افزودن دسته‌بندی موضوعی"),
+      });
+    } finally {
+      setCategoryRegistrySaving(false);
+    }
+  };
+
+  const handleSaveRenameCategory = async (oldName: string) => {
+    const cleanNew = normalizeTopicGroupName(editingCategoryDraft);
+    if (!cleanNew) {
+      setCategoryRegistryNotice({ ok: false, text: "نام جدید دسته‌بندی نمی‌تواند خالی باشد." });
+      return;
+    }
+    if (cleanNew.toLowerCase() === oldName.toLowerCase() && cleanNew === oldName) {
+      setEditingCategoryName(null);
+      setEditingCategoryDraft("");
+      return;
+    }
+    const collision = normalizedTopicCategories.some(
+      (c) => c.toLowerCase() !== oldName.toLowerCase() && c.toLowerCase() === cleanNew.toLowerCase()
+    );
+    if (collision) {
+      setCategoryRegistryNotice({
+        ok: false,
+        text: `دسته دیگری با نام «${cleanNew}» از قبل وجود دارد.`,
+      });
+      return;
+    }
+
+    const nextCategories = normalizeTopicCategoryRegistry(
+      normalizedTopicCategories.map((c) =>
+        c.toLowerCase() === oldName.toLowerCase() ? cleanNew : c
+      )
+    );
+    const nextChannels = channels.map((ch) => {
+      const currentGroups = normalizeTopicGroupList(ch.topicGroups);
+      if (!currentGroups.some((g) => g.toLowerCase() === oldName.toLowerCase())) {
+        return ch;
+      }
+      return {
+        ...ch,
+        topicGroups: normalizeTopicGroupList(
+          currentGroups.map((g) => (g.toLowerCase() === oldName.toLowerCase() ? cleanNew : g))
+        ),
+      };
+    });
+    const nextBindings = topicForumBindings.map((b) =>
+      (b.targetType || "group") === "group" && b.groupName.toLowerCase() === oldName.toLowerCase()
+        ? { ...b, groupName: cleanNew }
+        : b
+    );
+
+    setCategoryRegistrySaving(true);
+    setCategoryRegistryNotice(null);
+    try {
+      await onTopicCategoriesChange(nextCategories, { nextChannels, nextBindings });
+      setChannelGroupsDraft((prev) =>
+        normalizeTopicGroupList(
+          prev.map((g) => (g.toLowerCase() === oldName.toLowerCase() ? cleanNew : g))
+        )
+      );
+      setEditingCategoryName(null);
+      setEditingCategoryDraft("");
+      setCategoryRegistryNotice({
+        ok: true,
+        text: `دسته «${oldName}» به «${cleanNew}» تغییر نام یافت و در کانال‌ها به‌روزرسانی شد.`,
+      });
+    } catch (err) {
+      setCategoryRegistryNotice({
+        ok: false,
+        text: formatFirestoreErrorMessage(err, "خطا هنگام ویرایش نام دسته‌بندی"),
+      });
+    } finally {
+      setCategoryRegistrySaving(false);
+    }
+  };
+
+  const handleDeleteWorkspaceCategory = async (catName: string) => {
+    const nextCategories = normalizedTopicCategories.filter(
+      (c) => c.toLowerCase() !== catName.toLowerCase()
+    );
+    const nextChannels = channels.map((ch) => {
+      const currentGroups = normalizeTopicGroupList(ch.topicGroups);
+      if (!currentGroups.some((g) => g.toLowerCase() === catName.toLowerCase())) {
+        return ch;
+      }
+      return {
+        ...ch,
+        topicGroups: currentGroups.filter((g) => g.toLowerCase() !== catName.toLowerCase()),
+      };
+    });
+
+    setCategoryRegistrySaving(true);
+    setCategoryRegistryNotice(null);
+    try {
+      await onTopicCategoriesChange(nextCategories, { nextChannels });
+      setChannelGroupsDraft((prev) =>
+        prev.filter((g) => g.toLowerCase() !== catName.toLowerCase())
+      );
+      if (editingCategoryName?.toLowerCase() === catName.toLowerCase()) {
+        setEditingCategoryName(null);
+        setEditingCategoryDraft("");
+      }
+      if (activeBankCategory.toLowerCase() === catName.toLowerCase()) {
+        setActiveBankCategory(nextCategories[0] ?? "__custom__");
+      }
+      setCategoryRegistryNotice({
+        ok: true,
+        text: `دسته‌بندی «${catName}» از فهرست و عضویت کانال‌ها حذف شد.`,
+      });
+    } catch (err) {
+      setCategoryRegistryNotice({
+        ok: false,
+        text: formatFirestoreErrorMessage(err, "خطا هنگام حذف دسته‌بندی موضوعی"),
+      });
+    } finally {
+      setCategoryRegistrySaving(false);
+    }
+  };
+
+  const handleRestoreDefaultCategories = async () => {
+    const merged = normalizeTopicCategoryRegistry([
+      ...DEFAULT_TOPIC_GROUP_PRESETS,
+      ...normalizedTopicCategories,
+    ]);
+    setCategoryRegistrySaving(true);
+    setCategoryRegistryNotice(null);
+    try {
+      await onTopicCategoriesChange(merged);
+      setCategoryRegistryNotice({
+        ok: true,
+        text: "دسته‌های پیش‌فرض موضوعی بازگردانی و ذخیره شدند.",
+      });
+    } catch (err) {
+      setCategoryRegistryNotice({
+        ok: false,
+        text: formatFirestoreErrorMessage(err, "خطا هنگام بازگردانی دسته‌های پیش‌فرض"),
+      });
+    } finally {
+      setCategoryRegistrySaving(false);
+    }
+  };
+
+  const handleAddCustomGroup = async () => {
     const clean = normalizeTopicGroupName(customGroupInput);
     if (!clean) return;
     const next = normalizeTopicGroupList([...channelGroupsDraft, clean]);
@@ -394,13 +629,21 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
       setMatrixGroupEdits((prev) => ({ ...prev, [selectedChannel.id]: next }));
     }
     setCustomGroupInput("");
+    if (!normalizedTopicCategories.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+      const nextRegistry = normalizeTopicCategoryRegistry([...normalizedTopicCategories, clean]);
+      try {
+        await onTopicCategoriesChange(nextRegistry);
+      } catch {
+        // Non-blocking: user can still save on the channel or via registry editor.
+      }
+    }
   };
 
   const handleApplyKeywordPreset = (presetGroup: string) => {
     const presetWords =
       presetGroup === "__custom__"
         ? customKeywordBank
-        : TOPIC_GROUP_KEYWORD_PRESETS[presetGroup] ?? [];
+        : TOPIC_GROUP_KEYWORD_PRESETS[presetGroup] ?? customCategoryKeywords[presetGroup] ?? [];
     if (presetWords.length === 0) return;
     const merged = normalizeRoutingKeywordList([...parsedChannelKeywords, ...presetWords]);
     setKeywordsInput(merged.join("، "));
@@ -409,7 +652,7 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
 
   const handleApplyChannelGroupKeywords = () => {
     const wordsFromGroups = channelGroupsDraft.flatMap(
-      (grp) => TOPIC_GROUP_KEYWORD_PRESETS[grp] ?? []
+      (grp) => TOPIC_GROUP_KEYWORD_PRESETS[grp] ?? customCategoryKeywords[grp] ?? []
     );
     if (wordsFromGroups.length === 0) return;
     const merged = normalizeRoutingKeywordList([...parsedChannelKeywords, ...wordsFromGroups]);
@@ -448,17 +691,35 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
       .map((s) => s.trim().slice(0, 40))
       .filter(Boolean);
     if (parts.length === 0) return;
-    const nextBank = [...customKeywordBank];
-    for (const p of parts) {
-      if (!nextBank.some((x) => x.toLowerCase() === p.toLowerCase())) {
-        nextBank.unshift(p);
+    const isCustomCategoryTab =
+      activeBankCategory !== "__custom__" &&
+      !TOPIC_KEYWORD_BANK.some((b) => b.category === activeBankCategory);
+
+    if (isCustomCategoryTab) {
+      setCustomCategoryKeywords((prev) => {
+        const current = prev[activeBankCategory] ?? [];
+        const nextCat = [...current];
+        for (const p of parts) {
+          if (!nextCat.some((x) => x.toLowerCase() === p.toLowerCase())) {
+            nextCat.unshift(p);
+          }
+        }
+        return { ...prev, [activeBankCategory]: nextCat.slice(0, 40) };
+      });
+    } else {
+      const nextBank = [...customKeywordBank];
+      for (const p of parts) {
+        if (!nextBank.some((x) => x.toLowerCase() === p.toLowerCase())) {
+          nextBank.unshift(p);
+        }
       }
+      setCustomKeywordBank(nextBank.slice(0, 50));
+      setActiveBankCategory("__custom__");
     }
-    setCustomKeywordBank(nextBank.slice(0, 50));
+
     const merged = normalizeRoutingKeywordList([...parsedChannelKeywords, ...parts]);
     setKeywordsInput(merged.join("، "));
     setCustomBankKeywordInput("");
-    setActiveBankCategory("__custom__");
     setChannelRoutingNotice(null);
   };
 
@@ -1232,6 +1493,156 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
         )}
       </section>
 
+      {/* Section 0: Topic Categories Registry Settings */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              تنظیمات و مدیریت دسته‌بندی‌های موضوعی
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              دسته‌بندی‌های پایه و سفارشی فضای کاری (مثل «طنز و سرگرمی»، «حوادث» و...) را اینجا بسازید، ویرایش نام دهید یا حذف کنید تا در کل پنل و ربات اعمال شوند.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs tabular-nums text-slate-500">
+              {normalizedTopicCategories.length} / 30 دسته
+            </span>
+            <button
+              type="button"
+              disabled={categoryRegistrySaving}
+              onClick={() => void handleRestoreDefaultCategories()}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-45"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>بازگردانی دسته‌های پیش‌فرض</span>
+            </button>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => void handleCreateWorkspaceCategory(e)}
+          className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4"
+        >
+          <input
+            type="text"
+            maxLength={40}
+            value={newCategoryInput}
+            onChange={(e) => {
+              setNewCategoryInput(e.target.value);
+              setCategoryRegistryNotice(null);
+            }}
+            placeholder="نام دسته‌بندی جدید (مثلاً طنز و سرگرمی، سلامت، خودرو)..."
+            className="min-w-[240px] flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-sky-600 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={categoryRegistrySaving || !newCategoryInput.trim()}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-45"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>{categoryRegistrySaving ? "در حال ذخیره..." : "افزودن دسته‌بندی"}</span>
+          </button>
+        </form>
+
+        <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {normalizedTopicCategories.map((cat) => {
+            const isEditing = editingCategoryName === cat;
+            const channelCount = getChannelsForGroup(channels, cat).length;
+            return (
+              <div
+                key={cat}
+                className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2"
+              >
+                {isEditing ? (
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <input
+                      type="text"
+                      maxLength={40}
+                      value={editingCategoryDraft}
+                      onChange={(e) => setEditingCategoryDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveRenameCategory(cat);
+                        } else if (e.key === "Escape") {
+                          setEditingCategoryName(null);
+                          setEditingCategoryDraft("");
+                        }
+                      }}
+                      className="min-w-0 flex-1 rounded border border-sky-400 bg-white px-2 py-1 text-xs focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={categoryRegistrySaving}
+                      onClick={() => void handleSaveRenameCategory(cat)}
+                      title="ذخیره نام جدید"
+                      className="rounded bg-slate-900 px-2 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-45"
+                    >
+                      ذخیره
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCategoryName(null);
+                        setEditingCategoryDraft("");
+                      }}
+                      title="انصراف"
+                      className="rounded border border-slate-300 bg-white p-1 text-slate-600 hover:bg-slate-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-bold text-slate-900">{cat}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {channelCount > 0 ? `${channelCount} کانال متصل` : "بدون کانال متصل"}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={categoryRegistrySaving}
+                        onClick={() => {
+                          setEditingCategoryName(cat);
+                          setEditingCategoryDraft(cat);
+                          setCategoryRegistryNotice(null);
+                        }}
+                        title={`ویرایش ${cat}`}
+                        className="rounded border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-sky-500 hover:text-sky-700 disabled:opacity-45"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={categoryRegistrySaving}
+                        onClick={() => void handleDeleteWorkspaceCategory(cat)}
+                        title={`حذف ${cat}`}
+                        className="rounded border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-300 hover:bg-red-50 hover:text-red-600 disabled:opacity-45"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {categoryRegistryNotice && (
+          <p
+            className={`mt-3 text-xs font-semibold ${
+              categoryRegistryNotice.ok ? "text-emerald-700" : "text-red-600"
+            }`}
+          >
+            {categoryRegistryNotice.text}
+          </p>
+        )}
+      </section>
+
       {/* Section 1: Batch Multi-Channel Category Assignment */}
       <section className="rounded-xl border border-slate-200 bg-white p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1240,7 +1651,7 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
               تخصیص سریع دسته‌بندی برای همه کانال‌ها هم‌زمان
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              به‌سادگی مشخص کنید هر کانال عضو کدام دسته‌ها (عمومی، سیاسی، ورزشی، اقتصادی، فناوری، فرهنگی، بین‌الملل یا دسته‌های دلخواه) باشد و با یک کلیک ذخیره کنید.
+              به‌سادگی مشخص کنید هر کانال عضو کدام یک از دسته‌بندی‌های تعریف‌شده باشد و با یک کلیک ذخیره کنید.
             </p>
           </div>
           {channels.length > 0 && (
@@ -1449,14 +1860,26 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
             {/* Interactive Keyword Database & Curated Presets */}
             {(() => {
               const queryClean = keywordBankSearch.trim().toLowerCase();
+              const customWorkspaceCategories = availableGroupOptions.filter(
+                (grp) => !TOPIC_KEYWORD_BANK.some((b) => b.category.toLowerCase() === grp.toLowerCase())
+              );
               const activeBankMeta = TOPIC_KEYWORD_BANK.find(
                 (b) => b.category === activeBankCategory
               );
+              const activeCustomCatWords =
+                activeBankCategory !== "__custom__" && !activeBankMeta
+                  ? customCategoryKeywords[activeBankCategory] ?? []
+                  : [];
               const displayedWords: Array<{ word: string; category: string }> = queryClean
                 ? [
                     ...customKeywordBank
                       .filter((w) => w.toLowerCase().includes(queryClean))
                       .map((w) => ({ word: w, category: "سفارشی من" })),
+                    ...Object.entries(customCategoryKeywords).flatMap(([cat, words]) =>
+                      words
+                        .filter((w) => w.toLowerCase().includes(queryClean))
+                        .map((w) => ({ word: w, category: cat }))
+                    ),
                     ...TOPIC_KEYWORD_BANK.flatMap((b) =>
                       b.keywords
                         .filter((w) => w.toLowerCase().includes(queryClean))
@@ -1465,10 +1888,15 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
                   ]
                 : activeBankCategory === "__custom__"
                   ? customKeywordBank.map((w) => ({ word: w, category: "سفارشی من" }))
-                  : (activeBankMeta?.keywords ?? []).map((w) => ({
-                      word: w,
-                      category: activeBankCategory,
-                    }));
+                  : activeBankMeta
+                    ? activeBankMeta.keywords.map((w) => ({
+                        word: w,
+                        category: activeBankCategory,
+                      }))
+                    : activeCustomCatWords.map((w) => ({
+                        word: w,
+                        category: activeBankCategory,
+                      }));
 
               const selectedKeywordSet = new Set(
                 parsedChannelKeywords.map((k) => k.toLowerCase())
@@ -1549,6 +1977,39 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
                           </button>
                         );
                       })}
+                      {customWorkspaceCategories.map((cat) => {
+                        const isActiveTab = !queryClean && activeBankCategory === cat;
+                        const catWords = customCategoryKeywords[cat] ?? [];
+                        const activeCount = catWords.filter((w) =>
+                          selectedKeywordSet.has(w.toLowerCase())
+                        ).length;
+                        return (
+                          <button
+                            key={`ws-cat:${cat}`}
+                            type="button"
+                            onClick={() => {
+                              setKeywordBankSearch("");
+                              setActiveBankCategory(cat);
+                            }}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                              isActiveTab
+                                ? "bg-slate-900 text-white"
+                                : "bg-white text-slate-700 ring-1 ring-sky-200 hover:bg-sky-50"
+                            }`}
+                          >
+                            <span>{cat}</span>
+                            {(activeCount > 0 || catWords.length > 0) && (
+                              <span
+                                className={`mr-1 font-mono tabular-nums ${
+                                  isActiveTab ? "text-sky-300" : "text-sky-700"
+                                }`}
+                              >
+                                ({activeCount > 0 ? activeCount : catWords.length})
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                       <button
                         type="button"
                         onClick={() => {
@@ -1597,6 +2058,23 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
                       </button>
                     </div>
                   )}
+                  {!queryClean && !activeBankMeta && activeBankCategory !== "__custom__" && (
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                      <span>
+                        دسته اختصاصی «{activeBankCategory}» — کلیدواژه‌های دلخواه را از کادر زیر برای این موضوع اضافه کنید.
+                      </span>
+                      {activeCustomCatWords.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleApplyKeywordPreset(activeBankCategory)}
+                          className="inline-flex items-center gap-1 rounded-md bg-white px-2.5 py-1 font-semibold text-sky-800 ring-1 ring-slate-200 hover:ring-sky-500"
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>افزودن بسته {activeBankCategory}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {/* Clickable Keyword Grid */}
                   {displayedWords.length > 0 ? (
@@ -1633,7 +2111,9 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
                     <p className="mt-2.5 text-[11px] text-slate-500">
                       {queryClean
                         ? "کلیدواژه‌ای مطابق جست‌وجوی شما در بانک یافت نشد؛ می‌توانید آن را در کادر زیر اضافه کنید."
-                        : "هنوز کلیدواژه‌ای در بانک سفارشی خود ذخیره نکرده‌اید."}
+                        : activeBankCategory !== "__custom__" && !activeBankMeta
+                          ? `هنوز کلیدواژه‌ای برای دسته «${activeBankCategory}» ثبت نکرده‌اید؛ از کادر زیر اضافه کنید.`
+                          : "هنوز کلیدواژه‌ای در بانک سفارشی خود ذخیره نکرده‌اید."}
                     </p>
                   )}
 

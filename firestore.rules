@@ -118,6 +118,11 @@ service cloud.firestore {
         (arr.size() == 0 || arr[0] is map);
     }
 
+    function isValidTopicCategories(arr) {
+      return arr is list && arr.size() <= 30 &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 40));
+    }
+
     // --- Validation Blueprints ---
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'plan', 'status', 'createdAt', 'updatedAt']) &&
@@ -143,7 +148,7 @@ service cloud.firestore {
 
     function isValidWorkspace(data) {
       return data.keys().hasAll(['ownerId', 'name', 'defaultSignature', 'supportUsername', 'announcementUsername', 'language', 'status', 'modules', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'name', 'defaultSignature', 'supportUsername', 'announcementUsername', 'language', 'status', 'modules', 'socialModules', 'topicForumBindings', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'defaultSignature', 'supportUsername', 'announcementUsername', 'language', 'status', 'modules', 'socialModules', 'topicForumBindings', 'topicCategories', 'createdAt', 'updatedAt']) &&
         isValidId(data.ownerId) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         data.defaultSignature is string && data.defaultSignature.size() <= 600 &&
@@ -154,6 +159,7 @@ service cloud.firestore {
         isValidModulesMap(data.modules) &&
         (!('socialModules' in data) || isValidSocialModulesMap(data.socialModules)) &&
         (!('topicForumBindings' in data) || isValidForumBindings(data.topicForumBindings)) &&
+        (!('topicCategories' in data) || isValidTopicCategories(data.topicCategories)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -181,8 +187,8 @@ service cloud.firestore {
         data.workspaceId == workspaceId && isValidId(data.workspaceId) &&
         isValidId(data.ownerId) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
-        data.chatId is string && data.chatId.size() >= 5 && data.chatId.size() <= 64 &&
-        data.chatId.matches('^@[a-zA-Z0-9_]{5,32}$|^-?[0-9]{5,20}$') &&
+        data.chatId is string && data.chatId.size() >= 4 && data.chatId.size() <= 64 &&
+        data.chatId.matches('^@[a-zA-Z0-9_]{3,32}$|^-?[0-9]{5,20}$') &&
         data.isDefault is bool &&
         (!('topicGroups' in data) || isValidTopicGroups(data.topicGroups)) &&
         (!('routingKeywords' in data) || isValidRoutingKeywords(data.routingKeywords)) &&
@@ -364,9 +370,9 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().uid == existing().uid &&
         incoming().updatedAt == request.time && (
+          isAdmin() ||
           (isOwner(userId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'telegramUserId', 'updatedAt'])) ||
-          isAdmin()
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'telegramUserId', 'updatedAt']))
         );
       allow delete: if isAdmin() && isValidId(userId);
     }
@@ -397,12 +403,12 @@ service cloud.firestore {
           ? incoming().createdAt == request.time
           : incoming().createdAt == existing().createdAt) &&
         incoming().updatedAt == request.time && (
+          isAdmin() ||
           (('ownerId' in existing()) && existing().ownerId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
+            incoming().diff(existing()).changedKeys().hasOnly([
               'name', 'defaultSignature', 'supportUsername', 'announcementUsername',
-              'language', 'modules', 'socialModules', 'topicForumBindings', 'updatedAt'
-            ])) ||
-          isAdmin()
+              'language', 'modules', 'socialModules', 'topicForumBindings', 'topicCategories', 'updatedAt'
+            ]))
         );
       allow delete: if (isVerified() || isAdmin()) && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
 
@@ -432,8 +438,9 @@ service cloud.firestore {
             ? incoming().createdAt == request.time
             : incoming().createdAt == existing().createdAt) &&
           incoming().updatedAt == request.time && (
+            isAdmin() ||
             (isWorkspaceOwner(workspaceId) &&
-              incoming().diff(existing()).affectedKeys().hasOnly([
+              incoming().diff(existing()).changedKeys().hasOnly([
                 'name', 'chatId', 'isDefault', 'topicGroups', 'routingKeywords', 'queueMode', 'useDefaultSignature',
                 'signature', 'verifiedTitle', 'generalCleanup',
                 'removeTelegramIds', 'removeHashtags', 'removeInternalLinks',
@@ -443,8 +450,7 @@ service cloud.firestore {
                 'signaturePosition', 'mediaPosition', 'boldFirstLine',
                 'fontPreset', 'silentMode', 'disableWebPagePreview',
                 'relays', 'socialRelays', 'updatedAt'
-              ])) ||
-            isAdmin()
+              ]))
           );
         allow delete: if (isVerified() || isAdmin()) && isValidId(workspaceId) && isValidId(channelId) && (isWorkspaceOwner(workspaceId) || isAdmin());
       }
@@ -469,12 +475,12 @@ service cloud.firestore {
           incoming().workspaceId == existing().workspaceId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time && (
+            isAdmin() ||
             (isWorkspaceOwner(workspaceId) &&
               existing().status != 'DELETED' &&
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'rawText', 'formattedText', 'status', 'telegramMessageId', 'errorMessage', 'mediaType', 'mediaUrl', 'updatedAt'
-              ])) ||
-            isAdmin()
+              ]))
           );
         allow delete: if (isVerified() || isAdmin()) && isValidId(workspaceId) && isValidId(postId) && (isWorkspaceOwner(workspaceId) || isAdmin());
       }

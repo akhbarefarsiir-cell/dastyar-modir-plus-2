@@ -10,7 +10,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildDefaultChannelFollowSignature,
   CHANNEL_FONT_LABELS,
@@ -200,19 +200,34 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
   const [newRuleScope, setNewRuleScope] = useState<RemovalScope>("line");
   const [newRuleRegex, setNewRuleRegex] = useState(false);
 
+  const prevActiveChannelIdRef = useRef<string | null>(activeChannel?.id ?? null);
+
   useEffect(() => {
+    const nextId = activeChannel?.id ?? null;
+    const idChanged = prevActiveChannelIdRef.current !== nextId;
+    prevActiveChannelIdRef.current = nextId;
     setDraft(activeChannel);
-    setSaveNotice(null);
-    setWatermarkError(null);
+    if (idChanged) {
+      setSaveNotice(null);
+      setWatermarkError(null);
+    }
   }, [activeChannel]);
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!draft || !activeChannel) return false;
+    return JSON.stringify(draft) !== JSON.stringify(activeChannel);
+  }, [draft, activeChannel]);
 
   const handleEditChannelRow = (channelId: string) => {
     const target = channels.find((c) => c.id === channelId) ?? null;
+    const idChanged = activeChannel?.id !== channelId;
     onSelectChannel(channelId);
     if (target) {
       setDraft(target);
-      setSaveNotice(null);
-      setWatermarkError(null);
+      if (idChanged) {
+        setSaveNotice(null);
+        setWatermarkError(null);
+      }
     }
     setEditingHighlightId(channelId);
     window.setTimeout(() => {
@@ -1529,6 +1544,38 @@ export const WorkspaceChannelsPanel: React.FC<WorkspaceChannelsPanelProps> = ({
                 );
               })}
             </div>
+          </div>
+
+          {/* Bottom Save Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 px-6 py-4">
+            <div className="text-xs">
+              {saveNotice ? (
+                <span
+                  className={`font-semibold ${
+                    saveNotice.ok ? "text-emerald-700" : "text-red-600"
+                  }`}
+                >
+                  {saveNotice.text}
+                </span>
+              ) : hasUnsavedChanges ? (
+                <span className="font-semibold text-amber-700">
+                  تغییرات جدیدی اعمال شده است؛ برای ثبت نهایی دکمه ذخیره را بزنید.
+                </span>
+              ) : (
+                <span className="text-slate-500">
+                  همه تنظیمات کانال «{draft.name}» با آخرین وضعیت ذخیره شده است.
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSaveDraft()}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>{saving ? "در حال ذخیره..." : "ذخیره تنظیمات کانال"}</span>
+            </button>
           </div>
         </section>
 

@@ -3,6 +3,9 @@ import { BarChart3, Bot, Radio, Send, Settings, ShieldCheck, Shuffle } from "luc
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createDefaultStudioConfig,
+  DEFAULT_TOPIC_GROUP_PRESETS,
+  normalizeTopicCategoryRegistry,
+  normalizeTopicGroupList,
   type ChannelConfig,
   type ForceSubChannel,
   type ForumTopicBinding,
@@ -37,6 +40,7 @@ import {
   listWorkspacePosts,
   loadAdminMeta,
   loadPublicPlatformBundle,
+  updateWorkspaceChannelCategories,
   updateWorkspaceDoc,
   type PlanDoc,
   type PlatformAdminMetaDoc,
@@ -200,6 +204,7 @@ export const App: React.FC = () => {
       topicForumBindings?: ForumTopicBinding[];
       replaceForumBindings?: boolean;
       defaultRoutingMode?: TopicRoutingMode;
+      topicCategories?: string[];
     }): Promise<boolean> => {
       const p = override?.platform ?? platform;
       const sc = override?.screens ?? screens;
@@ -209,6 +214,8 @@ export const App: React.FC = () => {
       const currentWs = workspaceRef.current;
       const bindings = override?.topicForumBindings ?? currentWs?.topicForumBindings ?? [];
       const routingMode = override?.defaultRoutingMode ?? defaultRoutingMode;
+      const topicCategories =
+        override?.topicCategories ?? currentWs?.topicCategories ?? [...DEFAULT_TOPIC_GROUP_PRESETS];
       const snapshot: StudioConfig & { replaceForumBindings?: boolean } = {
         ...createDefaultStudioConfig(),
         botName: p.botName,
@@ -223,6 +230,7 @@ export const App: React.FC = () => {
         forceSubscriptionEnabled: p.forceSubscriptionEnabled,
         reportBackupEnabled: p.reportBackupEnabled,
         defaultRoutingMode: routingMode,
+        topicCategories,
         modules: p.modules,
         socialModules: p.socialModules ?? defaults.socialModules,
         forceSubChannels: fsub,
@@ -274,6 +282,69 @@ export const App: React.FC = () => {
         return syncRuntimeToServer({
           topicForumBindings: next,
           replaceForumBindings: true,
+        });
+      }
+      return true;
+    },
+    [isAdmin, syncRuntimeToServer]
+  );
+
+  const handleTopicCategoriesChange = useCallback(
+    async (
+      nextCategories: string[],
+      options?: { nextChannels?: StoredChannel[]; nextBindings?: ForumTopicBinding[] }
+    ): Promise<boolean> => {
+      const cleanCategories = normalizeTopicCategoryRegistry(nextCategories);
+      const currentWs = workspaceRef.current;
+      const currentChannels = channelsRef.current;
+      const nextBindings = options?.nextBindings;
+
+      if (!currentWs) return false;
+
+      if (options?.nextChannels) {
+        for (const nextCh of options.nextChannels) {
+          const prevCh = currentChannels.find((c) => c.id === nextCh.id);
+          const prevGroups = normalizeTopicGroupList(prevCh?.topicGroups);
+          const nextGroups = normalizeTopicGroupList(nextCh.topicGroups);
+          const changed =
+            prevGroups.length !== nextGroups.length ||
+            prevGroups.some((g, idx) => g !== nextGroups[idx]);
+          if (changed) {
+            await updateWorkspaceChannelCategories(currentWs.id, nextCh, {
+              topicGroups: nextGroups,
+            });
+          }
+        }
+      }
+
+      await updateWorkspaceDoc(currentWs.id, {
+        topicCategories: cleanCategories,
+        ...(nextBindings !== undefined ? { topicForumBindings: nextBindings } : {}),
+      });
+
+      setWorkspace((prev) => {
+        if (!prev) return prev;
+        const updated: WorkspaceDoc = {
+          ...prev,
+          topicCategories: cleanCategories,
+          ...(nextBindings !== undefined ? { topicForumBindings: nextBindings } : {}),
+        };
+        workspaceRef.current = updated;
+        return updated;
+      });
+
+      if (options?.nextChannels) {
+        channelsRef.current = options.nextChannels;
+        setChannels(options.nextChannels);
+      }
+
+      if (isAdmin) {
+        return syncRuntimeToServer({
+          topicCategories: cleanCategories,
+          ...(options?.nextChannels ? { channels: options.nextChannels } : {}),
+          ...(nextBindings !== undefined
+            ? { topicForumBindings: nextBindings, replaceForumBindings: true }
+            : {}),
         });
       }
       return true;
@@ -684,6 +755,8 @@ export const App: React.FC = () => {
                 }}
                 defaultSignature={workspace.defaultSignature}
                 botConfigured={botConfigured}
+                topicCategories={workspace.topicCategories ?? [...DEFAULT_TOPIC_GROUP_PRESETS]}
+                onTopicCategoriesChange={handleTopicCategoriesChange}
                 topicForumBindings={workspace.topicForumBindings ?? []}
                 onForumBindingsChange={handleForumBindingsChange}
                 defaultRoutingMode={defaultRoutingMode}

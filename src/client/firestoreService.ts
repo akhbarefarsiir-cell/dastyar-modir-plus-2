@@ -19,9 +19,11 @@ import {
   applyDefaultButtonIcons,
   buildDefaultChannelFollowSignature,
   createDefaultStudioConfig,
+  DEFAULT_TOPIC_GROUP_PRESETS,
   isValidWatermarkImageUrl,
   normalizeRoutingKeywordList,
   normalizeTelegramChatIdInput,
+  normalizeTopicCategoryRegistry,
   normalizeTopicGroupList,
   SCREEN_ORDER,
   type ChannelConfig,
@@ -76,6 +78,7 @@ export interface WorkspaceDoc {
   modules: Record<DomesticMessengerKey | "transfer_bots", boolean>;
   socialModules?: Record<SocialPlatformKey, boolean>;
   topicForumBindings?: ForumTopicBinding[];
+  topicCategories?: string[];
 }
 
 export interface PublishedPostDoc {
@@ -379,6 +382,9 @@ export async function ensureDefaultWorkspace(user: User): Promise<WorkspaceDoc> 
           virasty: Boolean(d.socialModules?.virasty ?? true),
         },
         topicForumBindings: sanitizeForumBindingsInput(d.topicForumBindings),
+        topicCategories: Array.isArray(d.topicCategories)
+          ? normalizeTopicCategoryRegistry(d.topicCategories)
+          : [...DEFAULT_TOPIC_GROUP_PRESETS],
       };
     }
 
@@ -396,6 +402,7 @@ export async function ensureDefaultWorkspace(user: User): Promise<WorkspaceDoc> 
       modules: { ...defaults.modules },
       socialModules: { ...defaults.socialModules! },
       topicForumBindings: [] as ForumTopicBinding[],
+      topicCategories: [...DEFAULT_TOPIC_GROUP_PRESETS],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -412,6 +419,7 @@ export async function ensureDefaultWorkspace(user: User): Promise<WorkspaceDoc> 
       modules: docData.modules,
       socialModules: docData.socialModules,
       topicForumBindings: [],
+      topicCategories: docData.topicCategories,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -431,6 +439,7 @@ export async function updateWorkspaceDoc(
       | "modules"
       | "socialModules"
       | "topicForumBindings"
+      | "topicCategories"
     >
   >
 ): Promise<void> {
@@ -453,13 +462,17 @@ export async function updateWorkspaceDoc(
     ...(patch.topicForumBindings !== undefined
       ? { topicForumBindings: sanitizeForumBindingsInput(patch.topicForumBindings) }
       : {}),
+    ...(patch.topicCategories !== undefined
+      ? { topicCategories: normalizeTopicCategoryRegistry(patch.topicCategories) }
+      : {}),
   };
   try {
     await updateDoc(ref, {
       ...mutablePatch,
       updatedAt: serverTimestamp(),
     });
-  } catch {
+  } catch (updateErr) {
+    console.warn(`[Firestore] updateDoc(${path}) failed, trying setDoc fallback:`, updateErr);
     // Fallback: heal legacy workspace documents missing required fields or containing stale keys
     try {
       const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
@@ -512,6 +525,9 @@ export async function updateWorkspaceDoc(
         modules: baseModules,
         socialModules: baseSocial,
         topicForumBindings: sanitizeForumBindingsInput(existingData.topicForumBindings),
+        topicCategories: Array.isArray(existingData.topicCategories)
+          ? normalizeTopicCategoryRegistry(existingData.topicCategories)
+          : [...DEFAULT_TOPIC_GROUP_PRESETS],
         ...mutablePatch,
         createdAt: hasValidCreatedAt ? existingCreatedAt : serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -797,7 +813,8 @@ export async function saveWorkspaceChannel(
       ...fields,
       updatedAt: serverTimestamp(),
     });
-  } catch {
+  } catch (updateErr) {
+    console.warn(`[Firestore] updateDoc(${path}) failed, trying setDoc fallback:`, updateErr);
     // Fallback: cleanly replace legacy channel documents containing stale keys or missing required fields
     try {
       const snap = await getDocFromServer(ref).catch(() => getDoc(ref));
@@ -839,7 +856,11 @@ export async function updateWorkspaceChannelCategories(
       ...(cleanKeywords !== undefined ? { routingKeywords: cleanKeywords } : {}),
       updatedAt: serverTimestamp(),
     });
-  } catch {
+  } catch (updateErr) {
+    console.warn(
+      `[Firestore] updateWorkspaceChannelCategories(${workspaceId}/${channel.id}) updateDoc failed, falling back to saveWorkspaceChannel:`,
+      updateErr
+    );
     await saveWorkspaceChannel(workspaceId, {
       ...channel,
       ...(cleanGroups !== undefined ? { topicGroups: cleanGroups } : {}),
@@ -866,7 +887,11 @@ export async function setDefaultChannelExclusive(
         isDefault: next.isDefault,
         updatedAt: serverTimestamp(),
       });
-    } catch {
+    } catch (updateErr) {
+      console.warn(
+        `[Firestore] setDefaultChannelExclusive(${workspaceId}/${prev.id}) updateDoc failed, falling back to saveWorkspaceChannel:`,
+        updateErr
+      );
       await saveWorkspaceChannel(workspaceId, next);
     }
   }

@@ -31,6 +31,7 @@ import {
   MEDIA_POSITION_LABELS,
   NAMED_RULE_META,
   normalizeRoutingKeywordList,
+  normalizeTopicCategoryRegistry,
   normalizeTopicGroupList,
   normalizeTopicGroupName,
   parseClockTime,
@@ -557,10 +558,14 @@ function sanitizeRuntimeConfig(cfg: StudioConfig): StudioConfig {
     cfg.defaultRoutingMode === "auto"
       ? cfg.defaultRoutingMode
       : base.defaultRoutingMode ?? "auto";
+  const topicCategories = Array.isArray(cfg.topicCategories)
+    ? normalizeTopicCategoryRegistry(cfg.topicCategories)
+    : [...DEFAULT_TOPIC_GROUP_PRESETS];
   return {
     ...base,
     ...cfg,
     defaultRoutingMode,
+    topicCategories,
     socialModules: {
       ...base.socialModules!,
       ...(cfg.socialModules ?? {}),
@@ -2057,7 +2062,10 @@ export async function setupGroupForumTopics(options: {
     });
   };
 
-  for (const preset of DEFAULT_TOPIC_GROUP_PRESETS) {
+  const workspacePresets = Array.isArray(runtimeConfig.topicCategories)
+    ? normalizeTopicCategoryRegistry(runtimeConfig.topicCategories)
+    : [...DEFAULT_TOPIC_GROUP_PRESETS];
+  for (const preset of workspacePresets) {
     addGroupTopic(preset);
   }
   for (const g of collectChannelGroups(runtimeConfig.channels)) {
@@ -3597,10 +3605,13 @@ function getAllKnownGroupNamesForChannel(ch: ChannelConfig): string[] {
     seen.add(key);
     out.push(clean);
   };
-  for (const preset of DEFAULT_TOPIC_GROUP_PRESETS) push(preset);
+  const workspacePresets = Array.isArray(runtimeConfig.topicCategories)
+    ? normalizeTopicCategoryRegistry(runtimeConfig.topicCategories)
+    : [...DEFAULT_TOPIC_GROUP_PRESETS];
+  for (const preset of workspacePresets) push(preset);
   for (const g of collectChannelGroups(runtimeConfig.channels)) push(g.name);
   for (const g of normalizeTopicGroupList(ch.topicGroups)) push(g);
-  return out.slice(0, 18);
+  return out.slice(0, 30);
 }
 
 async function sendChannelGroupsMenu(chatId: number, ch: ChannelConfig): Promise<void> {
@@ -3871,8 +3882,11 @@ function getKnownQuickBindGroups(): string[] {
     seen.add(key);
     knownGroups.push(clean);
   };
+  const workspacePresets = Array.isArray(runtimeConfig.topicCategories)
+    ? normalizeTopicCategoryRegistry(runtimeConfig.topicCategories)
+    : [...DEFAULT_TOPIC_GROUP_PRESETS];
   for (const g of collectChannelGroups(runtimeConfig.channels)) pushGrp(g.name);
-  for (const preset of DEFAULT_TOPIC_GROUP_PRESETS) pushGrp(preset);
+  for (const preset of workspacePresets) pushGrp(preset);
   return knownGroups;
 }
 
