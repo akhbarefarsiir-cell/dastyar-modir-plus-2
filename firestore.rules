@@ -207,7 +207,18 @@ service cloud.firestore {
         data.watermarkEnabled is bool &&
         (!('watermarkMode' in data) || (data.watermarkMode is string && data.watermarkMode in ['text', 'image'])) &&
         data.watermarkText is string && data.watermarkText.size() <= 80 &&
-        (!('watermarkImageUrl' in data) || (data.watermarkImageUrl is string && data.watermarkImageUrl.size() <= 80000 && (data.watermarkImageUrl == '' || data.watermarkImageUrl.matches('^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$|^https://.+')))) &&
+        (!('watermarkImageUrl' in data) || (
+          data.watermarkImageUrl is string &&
+          data.watermarkImageUrl.size() <= 80000 && (
+            data.watermarkImageUrl == '' ||
+            (data.watermarkImageUrl.size() >= 9 && data.watermarkImageUrl[0:8] == 'https://') ||
+            (data.watermarkImageUrl.size() >= 23 && data.watermarkImageUrl[0:22] == 'data:image/png;base64,') ||
+            (data.watermarkImageUrl.size() >= 24 && (
+              data.watermarkImageUrl[0:23] == 'data:image/jpeg;base64,' ||
+              data.watermarkImageUrl[0:23] == 'data:image/webp;base64,'
+            ))
+          )
+        )) &&
         data.watermarkPosition is string && data.watermarkPosition in ['bottom-right', 'bottom-left', 'top-right', 'top-left', 'center', 'random'] &&
         data.watermarkOpacity is number && data.watermarkOpacity >= 20 && data.watermarkOpacity <= 100 &&
         (!('watermarkSize' in data) || (data.watermarkSize is number && data.watermarkSize >= 50 && data.watermarkSize <= 200)) &&
@@ -567,5 +578,6 @@ service cloud.firestore {
         isAdmin();
       allow delete: if isAdmin() && isValidId(requestId);
     }
+
   }
 }

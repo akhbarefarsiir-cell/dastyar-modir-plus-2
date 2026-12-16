@@ -218,6 +218,36 @@ function makeDocId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, "");
 }
 
+function extractFirestoreErrorCode(error: unknown): string {
+  if (error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string") {
+    return (error as { code: string }).code;
+  }
+  return "";
+}
+
+function summarizeChannelPayloadShape(
+  fields: ReturnType<typeof buildMutableChannelFields>
+): Record<string, unknown> {
+  return {
+    nameLen: fields.name.length,
+    chatIdLen: fields.chatId.length,
+    chatIdMatchesRule: /^@[a-zA-Z0-9_]{3,32}$|^-?[0-9]{5,20}$/.test(fields.chatId),
+    topicGroupsLen: fields.topicGroups.length,
+    topicGroupsFirstLen: fields.topicGroups[0]?.length ?? 0,
+    routingKeywordsLen: fields.routingKeywords.length,
+    routingKeywordsFirstLen: fields.routingKeywords[0]?.length ?? 0,
+    signatureLen: fields.signature.length,
+    verifiedTitleLen: fields.verifiedTitle.length,
+    customRulesLen: fields.customRules.length,
+    watermarkTextLen: fields.watermarkText.length,
+    watermarkImageUrlLen: fields.watermarkImageUrl.length,
+    watermarkImageUrlPrefix: fields.watermarkImageUrl.slice(0, 24),
+    watermarkOpacity: fields.watermarkOpacity,
+    watermarkSize: fields.watermarkSize,
+    queueMode: fields.queueMode,
+  };
+}
+
 export function formatFirestoreErrorMessage(error: unknown, fallback: string): string {
   const raw = error instanceof Error ? error.message : String(error ?? "");
   let detail = raw;
@@ -533,7 +563,13 @@ export async function updateWorkspaceDoc(
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      handleFirestoreError(error, OperationType.UPDATE, path, {
+        phase: "setDocFallback",
+        updateErrorCode: extractFirestoreErrorCode(updateErr),
+        updateErrorMessage: updateErr instanceof Error ? updateErr.message : String(updateErr),
+        setDocErrorCode: extractFirestoreErrorCode(error),
+        patchKeys: Object.keys(mutablePatch),
+      });
     }
   }
 }
@@ -828,15 +864,39 @@ export async function saveWorkspaceChannel(
         Boolean(existingCreatedAt) &&
         typeof (existingCreatedAt as { toMillis?: unknown }).toMillis === "function";
 
-      await setDoc(ref, {
-        workspaceId,
-        ownerId: existingOwnerId,
-        ...fields,
-        createdAt: hasValidCreatedAt ? existingCreatedAt : serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await setDoc(ref, {
+          workspaceId,
+          ownerId: existingOwnerId,
+          ...fields,
+          createdAt: hasValidCreatedAt ? existingCreatedAt : serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (setErr) {
+        handleFirestoreError(setErr, OperationType.UPDATE, path, {
+          phase: "setDocFallback",
+          updateErrorCode: extractFirestoreErrorCode(updateErr),
+          updateErrorMessage: updateErr instanceof Error ? updateErr.message : String(updateErr),
+          setDocErrorCode: extractFirestoreErrorCode(setErr),
+          snapExists: snap.exists(),
+          snapFromCache: snap.metadata.fromCache,
+          existingKeys: Object.keys(existingData),
+          existingOwnerMatchesAuth: existingOwnerId === (auth.currentUser?.uid || ""),
+          existingWorkspaceMatches: existingData.workspaceId === workspaceId,
+          hasValidCreatedAt,
+          payloadShape: summarizeChannelPayloadShape(fields),
+        });
+      }
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      if (error instanceof Error && error.message.startsWith("{")) {
+        throw error;
+      }
+      handleFirestoreError(error, OperationType.UPDATE, path, {
+        phase: "getDocBeforeSetDocFallback",
+        updateErrorCode: extractFirestoreErrorCode(updateErr),
+        updateErrorMessage: updateErr instanceof Error ? updateErr.message : String(updateErr),
+        payloadShape: summarizeChannelPayloadShape(fields),
+      });
     }
   }
 }
