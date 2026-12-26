@@ -1,6 +1,6 @@
 # ممیزی مهندسی و ریسک‌سنجی پلتفرم دستیار مدیر پلاس (TypeScript / Node.js)
 
-> این سند جایگزین گزارش بایگانی‌شده‌ی پایتون (`docs/AUDIT_REPORT.md`) است و وضعیت **واقعی** مخزن فعلی (Node.js 22 + Express + React + Vite + TypeScript + Firebase/Firestore) را ثبت می‌کند.
+> این سند مرجع **واحد و واقعی** ممیزی مخزن فعلی (Node.js 22 + Express + React + Vite + TypeScript + Firebase/Firestore) است؛ فایل‌های قدیمی پایتون و گزارش سابق آن حذف شده‌اند.
 
 ---
 
@@ -53,7 +53,8 @@
 - [x] **P3-3: تفکیک ماژولار `src/routes/studio.ts` و `src/client/firestoreService.ts`** — مسیرهای استودیو به `src/routes/studio/{relays,schedules,telegramAdmin,runtimeConfig}.routes.ts` و تایپ‌ها/پلن‌های مشترک به `src/client/firestore/types.ts` تفکیک شدند.
 - [x] **P3-5: تست کامل چرخه یکتایی پرداخت آبان‌گیت‌وی (فاز ۵)** — بررسی Verify سمت سرور، رد تراکنش نامعتبر و عدم پردازش مجدد Callback تکراری.
 - [x] **P3-6: تست‌های یکپارچگی HTTP (`tests/api.test.mjs`) (فاز ۷)** — بررسی سلامت (`/health/live` و `/health/ready`)، سرآیندهای امنیتی، خطای JSON نامعتبر، مسدودسازی `401` مسیرهای محافظت‌شده و محدودیت نرخ `429` روی بازگشت پرداخت.
-- [ ] **P3-4: پاک‌سازی فایل‌ها و مهارت‌های قدیمی پایتون** — فقط پس از تأیید صریح مالک پروژه انجام شود.
+- [x] **P3-4: پاک‌سازی فایل‌ها و مهارت‌های قدیمی پایتون** — پوشه `.claude/skills/principal-python-engineering-system`، `deploy/`، `docs/AUDIT_REPORT.md`، `docs/00_START_HERE.md` و راهنماهای قدیمی پایتون حذف شدند و ساختار روی TypeScript یکدست شد.
+- [x] **P3-7: آماده‌سازی استقرار هاست اشتراکی cPanel** — ایجاد `server.cjs` (نقطه شروع سازگار با Passenger)، `docs/sql/schema.mysql.sql` (MySQL/MariaDB ویژه phpMyAdmin) و `docs/CPANEL_DEPLOY.md`.
 
 ---
 
