@@ -7,7 +7,7 @@
 
 # Node.js
 node_modules/
-dist/
+# dist/ is intentionally tracked so shared cPanel hosts can pull prebuilt client/server files directly
 
 # Runtime data, logs, backups
 *.log

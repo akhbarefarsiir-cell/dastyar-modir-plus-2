@@ -38,3 +38,10 @@ jobs:
 
       - name: Validate Firestore security rules
         run: npx eslint firestore.rules
+
+      - name: Upload built dist artifact (for cPanel)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dastyar-dist
+          path: dist/
+          retention-days: 14
