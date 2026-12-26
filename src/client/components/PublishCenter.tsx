@@ -1,5 +1,6 @@
 import { Clock, ExternalLink, FileText, ImagePlus, Pause, Pencil, Play, Plus, RefreshCw, Send, Trash2, Video, X } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ContentToolsCard } from "../modules/ContentToolsCard";
 import {
   collectChannelGroups,
   formatCaption,
@@ -195,6 +196,7 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
   const [rawText, setRawText] = useState("");
   const [previewScreen, setPreviewScreen] = useState<MenuScreenId>("main_panel");
   const [previewMessenger, setPreviewMessenger] = useState<ExtendedMessengerKey>("telegram");
+  const [showContentTools, setShowContentTools] = useState(false);
   const [selectedChannelIds, setSelectedChannelIds] = useState<string[]>(() =>
     activeChannel ? [activeChannel.id] : []
   );
@@ -2413,6 +2415,35 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+      </section>
+
+      {/* Collapsible Exclusive Content, Hijri Morning Date & Story Card Studio */}
+      <section className="rounded-xl border border-slate-200 bg-white">
+        <button
+          type="button"
+          onClick={() => setShowContentTools((prev) => !prev)}
+          className="flex w-full items-center justify-between px-6 py-4 text-right"
+        >
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">
+              ابزارهای محتوای اختصاصی و استوری خبری
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              قالب‌بندی ۴حالته خبر، سرخط تاریخ هجری صبحگاهی و ساخت کارت استوری بدون نیاز به AI
+            </p>
+          </div>
+          <span className="text-xs font-semibold text-sky-700">
+            {showContentTools ? "بستن ابزارها" : "باز کردن ابزارها"}
+          </span>
+        </button>
+        {showContentTools && (
+          <div className="border-t border-slate-100 p-4">
+            <ContentToolsCard
+              workspaceName={activeChannel?.name || botName}
+              defaultSignature={defaultSignature}
+            />
           </div>
         )}
       </section>

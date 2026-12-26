@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { settings } from "../config.js";
+import { checkRateLimit } from "../core/rateLimit.js";
 import {
   requireFirebaseAdmin,
   requireFirebaseAuth,
@@ -89,20 +90,15 @@ import {
 
 export const studioRouter = Router();
 
-const sendHistoryByUser = new Map<string, number[]>();
 const SEND_WINDOW_MS = 60_000;
 const MAX_SENDS_PER_WINDOW = 15;
 
 function checkSendRateLimit(key: string): boolean {
-  const now = Date.now();
-  const timestamps = (sendHistoryByUser.get(key) ?? []).filter((ts) => now - ts < SEND_WINDOW_MS);
-  if (timestamps.length >= MAX_SENDS_PER_WINDOW) {
-    sendHistoryByUser.set(key, timestamps);
-    return false;
-  }
-  timestamps.push(now);
-  sendHistoryByUser.set(key, timestamps);
-  return true;
+  return checkRateLimit(key, {
+    namespace: "rate_limits_studio_send",
+    windowMs: SEND_WINDOW_MS,
+    maxRequests: MAX_SENDS_PER_WINDOW,
+  }).allowed;
 }
 
 const VALID_EXTENDED_MESSENGERS = new Set<ExtendedMessengerKey>([

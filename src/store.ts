@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { settings } from "./config.js";
+import { readNamespace, writeNamespace } from "./core/persistence.js";
 import {
   AuditLogRecord,
   ChannelRecord,
@@ -54,6 +55,8 @@ export const ALL_PLATFORM_PERMISSIONS = [
   "workspace.view_any",
 ];
 
+const AUDIT_NAMESPACE = "core_audit_logs";
+
 export function logAudit(entry: Omit<AuditLogRecord, "id" | "createdAt">): AuditLogRecord {
   const record: AuditLogRecord = {
     ...entry,
@@ -61,10 +64,27 @@ export function logAudit(entry: Omit<AuditLogRecord, "id" | "createdAt">): Audit
     createdAt: new Date(),
   };
   db.auditLogs.push(record);
+  if (db.auditLogs.length > 500) {
+    db.auditLogs.splice(0, db.auditLogs.length - 500);
+  }
+  writeNamespace(
+    AUDIT_NAMESPACE,
+    db.auditLogs.map((item) => ({ ...item, createdAt: item.createdAt.toISOString() }))
+  );
   return record;
 }
 
 export function bootstrapStore(): void {
+  const savedAudit = readNamespace<Array<Omit<AuditLogRecord, "createdAt"> & { createdAt: string }>>(
+    AUDIT_NAMESPACE,
+    []
+  );
+  if (db.auditLogs.length === 0 && savedAudit.length > 0) {
+    for (const item of savedAudit) {
+      db.auditLogs.push({ ...item, createdAt: new Date(item.createdAt) });
+    }
+  }
+
   const superAdminTgId = settings.bootstrapSuperAdminTelegramId;
   if (superAdminTgId === null) return;
 

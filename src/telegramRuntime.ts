@@ -3,6 +3,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { INSECURE_SECRET_VALUES, settings } from "./config.js";
+import { sendIgapDirectMessage } from "./modules/messaging/igap.adapter.js";
+import { sendRubikaDirectMessage } from "./modules/messaging/rubika.adapter.js";
+import {
+  isStoredMediaPath,
+  readStoredMediaFileInDir,
+  resolvePostMediaFromRefInDir,
+  savePostMediaBufferInDir,
+} from "./runtime/mediaStore.js";
+import {
+  loadEncryptedSecretsFile,
+  saveEncryptedSecretsFile,
+  type PlatformSecretsStore,
+} from "./runtime/secretsStore.js";
 import {
   applyChannelWatermarkToMedia,
   decodeDataUrlBuffer,
@@ -166,151 +179,56 @@ const RELAY_SECRETS_FILE = path.join(projectRoot, "data", "relay-secrets.json");
 const SOCIAL_SECRETS_FILE = path.join(projectRoot, "data", "social-secrets.json");
 const SCHEDULER_FILE = path.join(projectRoot, "data", "scheduled-jobs.json");
 const POST_MEDIA_DIR = path.join(projectRoot, "data", "post-media");
-const LOCAL_MEDIA_FILENAME_RE = /^pm_[a-zA-Z0-9_-]{8,64}\.(jpg|jpeg|png|webp|gif|mp4|mov)$/;
-const LOCAL_MEDIA_PATH_RE = /^\/api\/media\/(pm_[a-zA-Z0-9_-]{8,64}\.(jpg|jpeg|png|webp|gif|mp4|mov))$/;
 
-const EXT_TO_MIME: Record<string, string> = {
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  png: "image/png",
-  webp: "image/webp",
-  gif: "image/gif",
-  mp4: "video/mp4",
-  mov: "video/quicktime",
-};
-
-export function isStoredMediaPath(raw: string): boolean {
-  return LOCAL_MEDIA_PATH_RE.test(raw.trim());
-}
+export { isStoredMediaPath };
 
 export function savePostMediaBuffer(input: {
   buffer: Buffer;
   mime: string;
   ext: string;
 }): string {
-  const rawExt = input.ext.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const safeExt = EXT_TO_MIME[rawExt] ? rawExt : input.mime.includes("video") ? "mp4" : "jpg";
-  fs.mkdirSync(POST_MEDIA_DIR, { recursive: true });
-  const filename = `pm_${Date.now().toString(36)}_${crypto.randomBytes(8).toString("hex")}.${safeExt}`;
-  const fullPath = path.join(POST_MEDIA_DIR, filename);
-  fs.writeFileSync(fullPath, input.buffer);
-
-  try {
-    const entries = fs.readdirSync(POST_MEDIA_DIR)
-      .filter((name) => LOCAL_MEDIA_FILENAME_RE.test(name))
-      .map((name) => {
-        const p = path.join(POST_MEDIA_DIR, name);
-        return { name, p, mtime: fs.statSync(p).mtimeMs };
-      })
-      .sort((a, b) => b.mtime - a.mtime);
-    for (const stale of entries.slice(160)) {
-      fs.unlinkSync(stale.p);
-    }
-  } catch {
-    // Non-fatal cleanup failure
-  }
-
-  return `/api/media/${filename}`;
+  return savePostMediaBufferInDir(POST_MEDIA_DIR, input);
 }
 
 export function readStoredMediaFile(
   filenameOrPath: string
 ): { buffer: Buffer; mime: string; ext: string } | null {
-  const trimmed = filenameOrPath.trim();
-  const filename = trimmed.startsWith("/api/media/")
-    ? trimmed.slice("/api/media/".length)
-    : trimmed;
-  if (!LOCAL_MEDIA_FILENAME_RE.test(filename)) return null;
-  const resolved = path.resolve(POST_MEDIA_DIR, filename);
-  if (!resolved.startsWith(path.resolve(POST_MEDIA_DIR) + path.sep)) return null;
-  try {
-    if (!fs.existsSync(resolved)) return null;
-    const buffer = fs.readFileSync(resolved);
-    const ext = path.extname(filename).slice(1).toLowerCase();
-    const mime = EXT_TO_MIME[ext] || "application/octet-stream";
-    return { buffer, mime, ext };
-  } catch {
-    return null;
-  }
+  return readStoredMediaFileInDir(POST_MEDIA_DIR, filenameOrPath);
 }
 
 export async function resolvePostMediaFromRef(
   mediaRef: string
 ): Promise<MediaBufferInput | null> {
-  const trimmed = mediaRef.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("data:")) {
-    return decodeDataUrlBuffer(trimmed);
-  }
-  if (isStoredMediaPath(trimmed)) {
-    return readStoredMediaFile(trimmed);
-  }
-  return resolveMediaBuffer(trimmed);
+  return resolvePostMediaFromRefInDir(POST_MEDIA_DIR, mediaRef);
 }
 
-interface RelaySecretsStore {
-  tokens: Partial<Record<DomesticMessengerKey, string>>;
-  relayUrls: Partial<Record<DomesticMessengerKey, string>>;
-}
+type RelaySecretsStore = PlatformSecretsStore<DomesticMessengerKey>;
+type SocialSecretsStore = PlatformSecretsStore<SocialPlatformKey>;
 
-interface SocialSecretsStore {
-  tokens: Partial<Record<SocialPlatformKey, string>>;
-  relayUrls: Partial<Record<SocialPlatformKey, string>>;
-}
-
-function loadRelaySecrets(): RelaySecretsStore {
-  try {
-    if (fs.existsSync(RELAY_SECRETS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(RELAY_SECRETS_FILE, "utf8")) as Partial<RelaySecretsStore>;
-      return {
-        tokens: parsed.tokens ?? {},
-        relayUrls: parsed.relayUrls ?? {},
-      };
-    }
-  } catch {
-    // Ignore malformed file and reset in memory.
-  }
-  return { tokens: {}, relayUrls: {} };
-}
-
-function loadSocialSecrets(): SocialSecretsStore {
-  try {
-    if (fs.existsSync(SOCIAL_SECRETS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(SOCIAL_SECRETS_FILE, "utf8")) as Partial<SocialSecretsStore>;
-      return {
-        tokens: parsed.tokens ?? {},
-        relayUrls: parsed.relayUrls ?? {},
-      };
-    }
-  } catch {
-    // Ignore malformed file and reset in memory.
-  }
-  return { tokens: {}, relayUrls: {} };
-}
-
-let relaySecrets: RelaySecretsStore = loadRelaySecrets();
-let socialSecrets: SocialSecretsStore = loadSocialSecrets();
+const initialRelayLoad = loadEncryptedSecretsFile<DomesticMessengerKey>(
+  RELAY_SECRETS_FILE,
+  "relay-tokens"
+);
+const initialSocialLoad = loadEncryptedSecretsFile<SocialPlatformKey>(
+  SOCIAL_SECRETS_FILE,
+  "social-tokens"
+);
+let relaySecrets: RelaySecretsStore = initialRelayLoad.store;
+let socialSecrets: SocialSecretsStore = initialSocialLoad.store;
 
 function persistRelaySecrets(): void {
-  try {
-    fs.mkdirSync(path.dirname(RELAY_SECRETS_FILE), { recursive: true });
-    const tmpFile = `${RELAY_SECRETS_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(relaySecrets), "utf8");
-    fs.renameSync(tmpFile, RELAY_SECRETS_FILE);
-  } catch (err) {
-    console.warn("[dastyar] Failed to persist relay secrets:", err);
-  }
+  saveEncryptedSecretsFile(RELAY_SECRETS_FILE, relaySecrets, "relay-tokens");
 }
 
 function persistSocialSecrets(): void {
-  try {
-    fs.mkdirSync(path.dirname(SOCIAL_SECRETS_FILE), { recursive: true });
-    const tmpFile = `${SOCIAL_SECRETS_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(socialSecrets), "utf8");
-    fs.renameSync(tmpFile, SOCIAL_SECRETS_FILE);
-  } catch (err) {
-    console.warn("[dastyar] Failed to persist social secrets:", err);
-  }
+  saveEncryptedSecretsFile(SOCIAL_SECRETS_FILE, socialSecrets, "social-tokens");
+}
+
+if (initialRelayLoad.needsMigration) {
+  persistRelaySecrets();
+}
+if (initialSocialLoad.needsMigration) {
+  persistSocialSecrets();
 }
 
 function getEnvRelayToken(key: DomesticMessengerKey): string {
@@ -1358,8 +1276,26 @@ async function sendToSingleDomesticRelay(options: {
     }
   }
 
-  // Rubika / iGap: dispatch via configured Transfer Worker endpoint if provided
+  // Rubika / iGap: use native Metadata/TextSigns adapters directly when no custom Worker URL is set
   if (!customWorkerUrl) {
+    if (key === "rubika" && token) {
+      const direct = await sendRubikaDirectMessage({
+        token,
+        chatId: targetChatId,
+        htmlOrText: text,
+        parseMode,
+      });
+      return { key, messenger: label, ok: direct.ok, detail: direct.detail };
+    }
+    if (key === "igap" && token) {
+      const direct = await sendIgapDirectMessage({
+        token,
+        chatId: targetChatId,
+        htmlOrText: text,
+        parseMode,
+      });
+      return { key, messenger: label, ok: direct.ok, detail: direct.detail };
+    }
     return {
       key,
       messenger: label,

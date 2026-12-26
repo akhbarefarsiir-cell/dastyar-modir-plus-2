@@ -1,89 +1,22 @@
-version: "3.9"
-
 services:
-  postgres:
-    image: postgres:16-alpine
+  app:
+    build: .
     restart: unless-stopped
+    env_file: .env
     environment:
-      POSTGRES_USER: dastyar
-      POSTGRES_PASSWORD: dastyar
-      POSTGRES_DB: dastyar
+      NODE_ENV: production
+      PORT: "3000"
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-file}
+      DATA_DIR: /app/data
+      TRANSFER_ALLOW_PRIVATE_URLS: ${TRANSFER_ALLOW_PRIVATE_URLS:-false}
     ports:
-      - "127.0.0.1:5432:5432"   # only this server; never expose the DB publicly
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U dastyar"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:6379:6379"   # Redis has no password — keep it local
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  api:
-    build: .
-    command: uvicorn dastyar.api.main:app --host 0.0.0.0 --port 8000
-    env_file: .env
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    ports:
-      - "8000:8000"
-
-  bot:
-    build: .
-    command: python -m dastyar.bot.main
-    env_file: .env
-    restart: unless-stopped
-    # Time to send «⏹ ... خاموش شد.» to the admins on docker stop/restart.
-    stop_grace_period: 30s
-    # Bot data folder, visible on the host as ./data: start/stop marker and
-    # the backup switch data/report-backup.json read by backup.py (deploy/backup.json "panel").
+      - "3000:3000"
     volumes:
       - ./data:/app/data
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  worker:
-    build: .
-    command: arq dastyar.workers.settings.WorkerSettings
-    env_file: .env
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  # Second, fully separate confidential bot (see dastyar/backup_notifier/).
-  # Only needs Postgres (read-only, for the activity summary) — no Redis.
-  # Does nothing at all if BACKUP_BOT_TOKEN is left empty in .env.
-  backup_bot:
-    build: .
-    command: python -m dastyar.backup_notifier.main
-    env_file: .env
-    restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-    volumes:
-      - backup_notifier_data:/app/backup_notifier_data
-
-volumes:
-  postgres_data:
-  backup_notifier_data:
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health/ready || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

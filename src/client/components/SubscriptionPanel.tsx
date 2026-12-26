@@ -16,6 +16,12 @@ import {
   type WorkspaceDoc,
 } from "../firestoreService";
 import { DomesticMessengerGuide } from "./DomesticMessengerGuide";
+import { PaymentsCard } from "../modules/PaymentsCard";
+import { Security2FACard } from "../modules/Security2FACard";
+import { TransferBotsCard } from "../modules/TransferBotsCard";
+import { WorkspaceTeamCard } from "../modules/WorkspaceTeamCard";
+
+type SettingsSectionTab = "overview" | "messengers" | "payments" | "team" | "security";
 
 type StoredChannel = ChannelConfig & { verifiedTitle: string };
 
@@ -73,6 +79,7 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
   onGoToChannels,
 }) => {
   const channelCount = channels.length;
+  const [sectionTab, setSectionTab] = useState<SettingsSectionTab>("overview");
   const [wsName, setWsName] = useState(workspace.name);
   const [defaultSig, setDefaultSig] = useState(workspace.defaultSignature);
   const [language, setLanguage] = useState<WorkspaceDoc["language"]>(workspace.language);
@@ -162,6 +169,34 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Unified sub-navigation eliminating duplicate top-level tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-2">
+        {(
+          [
+            ["overview", "عمومی و اشتراک"],
+            ["messengers", "پیام‌رسان‌ها و ربات انتقال"],
+            ["payments", "درگاه آبان‌گیت‌وی"],
+            ["team", "تیم و دسترسی"],
+            ["security", "تأیید دومرحله‌ای (2FA)"],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setSectionTab(id)}
+            className={`whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              sectionTab === id
+                ? "bg-slate-900 text-white"
+                : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {sectionTab === "overview" && (
+        <>
       {/* Workspace Settings */}
       <section className="rounded-xl border border-slate-200 bg-white p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -272,23 +307,6 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
         </form>
       </section>
 
-      {/* Transparent step-by-step domestic & social messengers guide, credentials & instant connection inputs */}
-      <DomesticMessengerGuide
-        isAdmin={isAdmin}
-        workspaceId={workspace.id}
-        relaysConfigured={relaysConfigured}
-        onRelaysConfiguredChange={onRelaysConfiguredChange}
-        socialConfigured={socialConfigured}
-        onSocialConfiguredChange={onSocialConfiguredChange}
-        modules={modules}
-        onToggleModule={(key, next) => void handleToggleModule(key, next)}
-        socialModules={socialModules}
-        onToggleSocialModule={(key, next) => void handleToggleSocialModule(key, next)}
-        channels={channels}
-        onChannelsChange={onChannelsChange}
-        onGoToChannels={onGoToChannels}
-      />
-
       {/* Upgrade Request */}
       <section className="rounded-xl border border-slate-200 bg-white p-6">
         <h2 className="text-base font-bold text-slate-900">درخواست ارتقا یا تمدید اشتراک</h2>
@@ -353,6 +371,40 @@ export const SubscriptionPanel: React.FC<SubscriptionPanelProps> = ({
           </div>
         )}
       </section>
+        </>
+      )}
+
+      {sectionTab === "messengers" && (
+        <div className="space-y-6">
+          <DomesticMessengerGuide
+            isAdmin={isAdmin}
+            workspaceId={workspace.id}
+            relaysConfigured={relaysConfigured}
+            onRelaysConfiguredChange={onRelaysConfiguredChange}
+            socialConfigured={socialConfigured}
+            onSocialConfiguredChange={onSocialConfiguredChange}
+            modules={modules}
+            onToggleModule={(key, next) => void handleToggleModule(key, next)}
+            socialModules={socialModules}
+            onToggleSocialModule={(key, next) => void handleToggleSocialModule(key, next)}
+            channels={channels}
+            onChannelsChange={onChannelsChange}
+            onGoToChannels={onGoToChannels}
+          />
+          <TransferBotsCard workspaceId={workspace.id} />
+        </div>
+      )}
+
+      {sectionTab === "payments" && (
+        <PaymentsCard
+          workspaceId={workspace.id}
+          plans={plans.map((p) => ({ id: p.id, name: p.name, priceToman: p.priceToman }))}
+        />
+      )}
+
+      {sectionTab === "team" && <WorkspaceTeamCard workspaceId={workspace.id} />}
+
+      {sectionTab === "security" && <Security2FACard />}
     </div>
   );
 };

@@ -1,4 +1,7 @@
-# Audit Report — Uploaded Project
+# Audit Report — Uploaded Project (Legacy Python Archive)
+
+> **توجه:** این گزارش مربوط به نسخه **بایگانی‌شده پایتون** (FastAPI / SQLAlchemy / Alembic) است و وضعیت مخزن فعلی TypeScript/Node.js را بازتاب نمی‌دهد.  
+> برای ممیزی واقعی، اندازه‌ی فایل‌ها، وضعیت امنیتی و نقشه راه فعلی، به سند **`docs/ENGINEERING_AUDIT.md`** و **`docs/DATA_INVENTORY.md`** مراجعه کنید.
 
 ## Executive Summary
 

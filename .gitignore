@@ -21,6 +21,11 @@ backup_notifier_data/
 *.dump
 *.sql.gz
 
+# Temp / Legacy bytecode
+*.tmp
+__pycache__/
+*.py[cod]
+
 # Editors / OS
 .idea/
 .vscode/

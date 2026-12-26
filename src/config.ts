@@ -101,7 +101,7 @@ export function loadSettings(): Settings {
     databaseUrl: process.env.DATABASE_URL || "",
     redisUrl: process.env.REDIS_URL || "",
     transferAllowPrivateUrls:
-      (process.env.TRANSFER_ALLOW_PRIVATE_URLS ?? "true").toLowerCase() !== "false",
+      (process.env.TRANSFER_ALLOW_PRIVATE_URLS ?? "false").toLowerCase() === "true",
     telegramBotToken: (process.env.TELEGRAM_BOT_TOKEN || "").trim(),
     telegramWebhookSecret,
     telegramWebhookPublicUrl,

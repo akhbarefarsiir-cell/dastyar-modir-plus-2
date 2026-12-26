@@ -20,7 +20,10 @@
     "src/store.ts",
     "src/telegramRuntime.ts",
     "src/types.ts",
+    "src/core/**/*.ts",
+    "src/modules/**/*.ts",
     "src/routes/**/*.ts",
+    "src/runtime/**/*.ts",
     "src/shared/**/*.ts"
   ],
   "exclude": ["node_modules", "dist", "src/client"]

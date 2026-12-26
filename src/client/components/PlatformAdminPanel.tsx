@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { BackupCenterCard } from "../modules/BackupCenterCard";
 import {
   createDefaultStudioConfig,
   DEFAULT_BOT_USERNAME,
@@ -71,7 +72,7 @@ interface PlatformAdminPanelProps {
   onGoToBotSetup: () => void;
 }
 
-type AdminSubTab = "settings" | "requests" | "users" | "menus" | "plans";
+type AdminSubTab = "settings" | "requests" | "users" | "menus" | "plans" | "backup";
 
 const MODULE_LABELS: Array<{ key: DomesticMessengerKey | "transfer_bots"; label: string }> = [
   { key: "rubika", label: "روبیکا" },
@@ -419,6 +420,7 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
               ["users", "کاربران"],
               ["menus", "منوهای زنده ربات"],
               ["plans", "پلن‌ها"],
+              ["backup", "بکاپ و گزارش"],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -1067,6 +1069,7 @@ export const PlatformAdminPanel: React.FC<PlatformAdminPanelProps> = ({
           ))}
         </div>
       )}
+      {subTab === "backup" && <BackupCenterCard />}
     </div>
   );
 };
