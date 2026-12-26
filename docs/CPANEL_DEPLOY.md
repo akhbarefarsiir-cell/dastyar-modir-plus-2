@@ -7,7 +7,7 @@
 ---
 
 ## ۱. پیش‌نیازهای هاست cPanel
-- بخش **Setup Node.js App** با نسخه **Node.js 22** (یا حداقل Node.js 20 LTS)
+- بخش **Setup Node.js App** با نسخه **Node.js 22** (یا `20.x`)؛ **اگر هاست فقط Node.js `18.20.8` دارد** هم می‌توانید نسخه ساخته‌شده (`dist/`) را با یک `package.json` سبک (فقط `dotenv`، `express` و `jsonwebtoken`) روی سرور اجرا کنید. *(ساخت اولیه `npm run build` روی سیستم خودتان با Node 20/22 انجام می‌شود.)*
 - گواهی SSL فعال (**AutoSSL / Let's Encrypt**) برای دامنه `https://dastyar.farsi-group.ir`
 - دسترسی به **File Manager** یا SSH/Git
 - *(اختیاری برای دیتابیس رابطه‌ای)*: **MySQL 8+** یا **MariaDB 10.6+** در cPanel
@@ -35,6 +35,7 @@ npm run build
 - `package.json`
 - `package-lock.json` *(در صورت وجود)*
 - `server.cjs` *(نقطه شروع سازگار با Passenger در cPanel)*
+- `firebase-applet-config.json` *(برای تأیید توکن ورود Firebase در سمت سرور)*
 - `.env` *(از روی `.env.example` بسازید)*
 - `data/` *(پوشه خالی با دسترسی نوشتن برای کاربر هاست جهت ذخیره فایل‌ها و توکن‌های رمزنگاری‌شده)*
 
