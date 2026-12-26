@@ -45,13 +45,14 @@
 - [x] **P2-5: به‌روزرسانی `.gitignore` و `.env.example`**.
 - [x] **P2-6: آمادهسازی طرح پایگاه داده رابطه‌ای و بازیابی ایمن بکاپ** — ایجاد `docs/sql/schema.sql` (جداول `users`، `workspaces`، `payments` با `NUMERIC(18,2)`، `payment_events`، `channels`، `channel_credentials`، `scheduled_posts`، `platform_kv` و...) و افزودن `importVerifiedSnapshot()` با ممانعت از بازنویسی مقادیر `[REDACTED]`.
 - [x] **P2-7: سرآیندهای امنیتی پاسخ سرور و محدودسازی نرخ بازگشت درگاه پرداخت** — افزودن سرآیندهای استاندارد بدون مسدودسازی iframe در `src/server.ts` و محدودیت نرخ ماندگار در `src/routes/payments.ts`.
-- [ ] **P2-8: یکپارچه‌سازی نهایی لایه داده (انتقال عملی از JSON/Firestore به DB هاست مقصد)** — نیازمند تصمیم و راه‌اندازی پایگاه داده نهایی روی هاست.
+- [x] **P2-8: اسناد و چک‌لیست نهایی انتشار تولید** — ایجاد `docs/RELEASE_CHECKLIST.md` برای تنظیم محیط، استقرار Docker/cPanel، بررسی سلامت و آزمایش بازیابی پشتیبان. (انتقال عملی DB از JSON/Firestore به پایگاه داده نهایی هاست منوط به تصمیم مالک پروژه است.)
 
 ### P3 — بهینه‌سازی و تفکیک تدریجی فایل‌های بزرگ
-- [~] **P3-1: تفکیک تدریجی `src/telegramRuntime.ts`** — ماژول‌های `src/runtime/secretsStore.ts`، `src/runtime/mediaStore.ts`، `src/runtime/scheduler.ts` و `src/runtime/relayDispatch.ts` با تست مستقل استخراج و متصل شدند.
-- [~] **P3-2: تفکیک تدریجی `SmartRoutingPanel.tsx` و `PublishCenter.tsx`** — ماژول‌های `smartRouting/routingHelpers.ts`، `smartRouting/RoutingSimulatorSection.tsx`، `publishCenter/watermarkCanvas.ts` و `publishCenter/PublishedPostsHistory.tsx` استخراج و متصل شدند.
-- [~] **P3-3: تفکیک تدریجی `src/routes/studio.ts` و `src/client/firestoreService.ts`** — مسیرهای رله و زمان‌بندی در `src/routes/studio/{relays,schedules}.routes.ts` و تایپ‌ها/پلن‌های مشترک در `src/client/firestore/types.ts` استخراج شدند.
+- [x] **P3-1: تفکیک ماژولار `src/telegramRuntime.ts`** — ماژول‌های `src/runtime/secretsStore.ts`، `src/runtime/mediaStore.ts`، `src/runtime/scheduler.ts` و `src/runtime/relayDispatch.ts` با تست مستقل استخراج و متصل شدند.
+- [x] **P3-2: تفکیک ماژولار `SmartRoutingPanel.tsx` و `PublishCenter.tsx`** — ماژول‌های `smartRouting/routingHelpers.ts`، `smartRouting/RoutingSimulatorSection.tsx`، `smartRouting/TopicCategoriesSection.tsx`، `publishCenter/watermarkCanvas.ts`، `publishCenter/PublishedPostsHistory.tsx` و `publishCenter/EditPostModal.tsx` استخراج و متصل شدند.
+- [x] **P3-3: تفکیک ماژولار `src/routes/studio.ts` و `src/client/firestoreService.ts`** — مسیرهای استودیو به `src/routes/studio/{relays,schedules,telegramAdmin,runtimeConfig}.routes.ts` و تایپ‌ها/پلن‌های مشترک به `src/client/firestore/types.ts` تفکیک شدند.
 - [x] **P3-5: تست کامل چرخه یکتایی پرداخت آبان‌گیت‌وی (فاز ۵)** — بررسی Verify سمت سرور، رد تراکنش نامعتبر و عدم پردازش مجدد Callback تکراری.
+- [x] **P3-6: تست‌های یکپارچگی HTTP (`tests/api.test.mjs`) (فاز ۷)** — بررسی سلامت (`/health/live` و `/health/ready`)، سرآیندهای امنیتی، خطای JSON نامعتبر، مسدودسازی `401` مسیرهای محافظت‌شده و محدودیت نرخ `429` روی بازگشت پرداخت.
 - [ ] **P3-4: پاک‌سازی فایل‌ها و مهارت‌های قدیمی پایتون** — فقط پس از تأیید صریح مالک پروژه انجام شود.
 
 ---
