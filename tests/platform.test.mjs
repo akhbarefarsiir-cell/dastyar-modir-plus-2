@@ -9,6 +9,7 @@ import test, { beforeEach } from "node:test";
 process.env.STORAGE_DRIVER = "memory";
 process.env.SECRET_KEY = "test-only-ephemeral-secret-key-for-automated-suite";
 
+const { settings } = await import("../dist/server/config.js");
 const { encryptSecret, decryptSecret, safeEqual, sha256Hex } = await import(
   "../dist/server/core/crypto.js"
 );
@@ -34,6 +35,18 @@ const {
 const { db, logAudit, bootstrapStore } = await import(
   "../dist/server/store.js"
 );
+const {
+  computeScheduleTiming,
+  getDueScheduledJobs,
+  advanceJobAfterRun,
+  saveScheduledJobsToFile,
+  loadScheduledJobsFromFile,
+} = await import("../dist/server/runtime/scheduler.js");
+const {
+  truncateForTwitter,
+  sendToSingleDomesticRelay,
+  sendToSingleSocialPlatform,
+} = await import("../dist/server/runtime/relayDispatch.js");
 const { checkRateLimit, resetRateLimitNamespace } = await import(
   "../dist/server/core/rateLimit.js"
 );
@@ -450,4 +463,202 @@ test("store: audit logs persist across restart via storage adapter namespace", (
   bootstrapStore();
   assert.equal(db.auditLogs.length, 1);
   assert.equal(db.auditLogs[0].action, "test.action");
+});
+
+test("scheduler: calculates delay/once/recurring timings, filters due jobs, and advances runs", () => {
+  const nowMs = Date.parse("2026-06-01T10:00:00Z");
+
+  const delay = computeScheduleTiming({ kind: "delay", delayMinutes: 15, nowMs });
+  assert.equal(delay.ok, true);
+  assert.equal(delay.nextRunMs, nowMs + 15 * 60_000);
+
+  const pastOnce = computeScheduleTiming({
+    kind: "once",
+    runAt: new Date(nowMs - 120_000).toISOString(),
+    nowMs,
+  });
+  assert.equal(pastOnce.ok, false);
+
+  const recurring = computeScheduleTiming({
+    kind: "recurring",
+    repeatUnit: "hours",
+    repeatEvery: 2,
+    nowMs,
+  });
+  assert.equal(recurring.ok, true);
+  assert.equal(recurring.repeatIntervalMinutes, 120);
+
+  const jobDue = {
+    id: "j1",
+    workspaceId: "ws",
+    ownerUid: "u1",
+    channelIds: ["c1"],
+    channelNames: ["کانال"],
+    rawText: "تست",
+    kind: "recurring",
+    repeatUnit: "minutes",
+    repeatEvery: 30,
+    repeatIntervalMinutes: 30,
+    nextRunAt: new Date(nowMs - 1000).toISOString(),
+    lastRunAt: null,
+    runCount: 0,
+    maxRuns: 1,
+    paused: false,
+    lastStatus: "pending",
+    createdAt: new Date(nowMs).toISOString(),
+  };
+  const jobFuture = { ...jobDue, id: "j2", nextRunAt: new Date(nowMs + 60_000).toISOString() };
+  const jobPaused = { ...jobDue, id: "j3", paused: true };
+
+  assert.deepEqual(
+    getDueScheduledJobs([jobDue, jobFuture, jobPaused], nowMs).map((j) => j.id),
+    ["j1"]
+  );
+
+  advanceJobAfterRun(jobDue, 1, 1, nowMs);
+  assert.equal(jobDue.runCount, 1);
+  assert.equal(jobDue.paused, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dastyar-sch-"));
+  const filePath = path.join(tmpDir, "scheduled-jobs.json");
+  try {
+    assert.equal(saveScheduledJobsToFile(filePath, [jobDue]), true);
+    const loaded = loadScheduledJobsFromFile(filePath);
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0].id, "j1");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("relayDispatch: truncates tweets, blocks unsafe custom worker URLs, and enforces media requirements", async () => {
+  const longText = "الف ".repeat(100);
+  const tweet = truncateForTwitter(longText);
+  assert.ok(tweet.length <= 280);
+  assert.ok(tweet.endsWith("…"));
+
+  const blockedDomestic = await sendToSingleDomesticRelay({
+    key: "rubika",
+    targetChatId: "c123",
+    text: "سلام",
+    parseMode: "plain",
+    token: "tok",
+    customWorkerUrl: "http://127.0.0.1:9000/send",
+  });
+  assert.equal(blockedDomestic.ok, false);
+
+  const blockedSocial = await sendToSingleSocialPlatform({
+    key: "twitter",
+    target: "@acct",
+    text: "سلام",
+    titleLine: "سلام",
+    token: "tok",
+    customWorkerUrl: "http://169.254.169.254/latest/meta-data",
+  });
+  assert.equal(blockedSocial.ok, false);
+
+  const missingVideo = await sendToSingleSocialPlatform({
+    key: "aparat",
+    target: "@acct",
+    text: "متن بدون ویدیو",
+    titleLine: "تیتر",
+    token: "tok",
+    customWorkerUrl: "",
+  });
+  assert.equal(missingVideo.ok, false);
+});
+
+test("payments: server-side verify transitions to PAID once and duplicate callbacks are idempotent", async () => {
+  const prevToken = settings.abangatewayApiToken;
+  const prevBase = settings.abangatewayBaseUrl;
+  const prevCallback = settings.abangatewayPublicCallbackUrl;
+  const prevFetch = globalThis.fetch;
+
+  let verifyCalls = 0;
+  let verifyShouldPass = true;
+
+  settings.abangatewayApiToken = "test-gateway-token";
+  settings.abangatewayBaseUrl = "https://gateway.example.com";
+  settings.abangatewayPublicCallbackUrl = "https://app.example.com/payments/abangateway/callback";
+
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.endsWith("/api/v1/request")) {
+      return new Response(
+        JSON.stringify({
+          authority: "AUTH-1001",
+          payment_url: "https://gateway.example.com/pay/AUTH-1001",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (target.endsWith("/api/v1/verify")) {
+      verifyCalls += 1;
+      if (verifyShouldPass) {
+        return new Response(
+          JSON.stringify({ ok: true, verified: true, tracking_code: "TRK-999" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: false, verified: false, message: "تراکنش نامعتبر" }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${target}`);
+  };
+
+  try {
+    const created = await createAbanGatewayOrder({
+      workspaceId: "ws_pay",
+      ownerUid: "owner_pay",
+      planId: "pro",
+      planName: "حرفه‌ای",
+      amountToman: 490000,
+    });
+    assert.equal(created.ok, true);
+    assert.equal(created.order.status, "PENDING");
+    assert.equal(created.order.authority, "AUTH-1001");
+
+    // First callback verifies with gateway and marks PAID
+    const first = await verifyAbanGatewayCallback({
+      invoiceCode: created.order.invoiceCode,
+      authority: "AUTH-1001",
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.alreadyProcessed, undefined);
+    assert.equal(first.order.status, "PAID");
+    assert.equal(first.order.trackingCode, "TRK-999");
+    assert.equal(verifyCalls, 1);
+
+    // Duplicate callback returns alreadyProcessed without hitting gateway again
+    const dup = await verifyAbanGatewayCallback({
+      invoiceCode: created.order.invoiceCode,
+      authority: "AUTH-1001",
+    });
+    assert.equal(dup.ok, true);
+    assert.equal(dup.alreadyProcessed, true);
+    assert.equal(verifyCalls, 1);
+
+    // Failed verification marks FAILED and never activates
+    verifyShouldPass = false;
+    const secondOrder = await createAbanGatewayOrder({
+      workspaceId: "ws_pay",
+      ownerUid: "owner_pay",
+      planId: "starter",
+      planName: "پایه",
+      amountToman: 190000,
+    });
+    const failed = await verifyAbanGatewayCallback({
+      invoiceCode: secondOrder.order.invoiceCode,
+      authority: secondOrder.order.authority,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.order.status, "FAILED");
+  } finally {
+    globalThis.fetch = prevFetch;
+    settings.abangatewayApiToken = prevToken;
+    settings.abangatewayBaseUrl = prevBase;
+    settings.abangatewayPublicCallbackUrl = prevCallback;
+  }
 });

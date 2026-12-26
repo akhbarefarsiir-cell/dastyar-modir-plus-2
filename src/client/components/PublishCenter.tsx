@@ -37,118 +37,11 @@ import {
 } from "../utils/jalali";
 import { JalaliDateTimePicker } from "./JalaliDateTimePicker";
 import { TelegramPhone } from "./TelegramPhone";
-
-const MAX_UPLOAD_BYTES = 14 * 1024 * 1024;
-
-function loadImageElement(src: string, crossOrigin?: boolean): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    if (crossOrigin) img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("image load failed"));
-    img.src = src;
-  });
-}
-
-function getCanvasCoords(
-  pos: FixedWatermarkPosition,
-  canvasW: number,
-  canvasH: number,
-  boxW: number,
-  boxH: number,
-  pad: number
-): { x: number; y: number } {
-  switch (pos) {
-    case "top-left":
-      return { x: pad, y: pad };
-    case "top-right":
-      return { x: canvasW - boxW - pad, y: pad };
-    case "center":
-      return { x: (canvasW - boxW) / 2, y: (canvasH - boxH) / 2 };
-    case "bottom-left":
-      return { x: pad, y: canvasH - boxH - pad };
-    case "bottom-right":
-    default:
-      return { x: canvasW - boxW - pad, y: canvasH - boxH - pad };
-  }
-}
-
-async function applyWatermarkToImageDataUrl(
-  baseDataUrl: string,
-  channel: ChannelConfig,
-  seed: number
-): Promise<{ dataUrl: string; applied: boolean }> {
-  const wm = channel.watermark;
-  if (!wm.enabled) return { dataUrl: baseDataUrl, applied: false };
-  const hasImageWm = wm.mode === "image" && Boolean(wm.imageDataUrl?.trim());
-  const hasTextWm = wm.mode !== "image" && Boolean(wm.text.trim());
-  if (!hasImageWm && !hasTextWm) return { dataUrl: baseDataUrl, applied: false };
-
-  try {
-    const baseImg = await loadImageElement(baseDataUrl);
-    const width = baseImg.naturalWidth || baseImg.width;
-    const height = baseImg.naturalHeight || baseImg.height;
-    if (!width || !height) return { dataUrl: baseDataUrl, applied: false };
-
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return { dataUrl: baseDataUrl, applied: false };
-
-    ctx.drawImage(baseImg, 0, 0, width, height);
-
-    const pos = resolveWatermarkPosition(wm.position, seed);
-    const opacity = Math.max(0.2, Math.min(1, (wm.opacity ?? 75) / 100));
-    const scale = Math.max(0.5, Math.min(2, (wm.size ?? 100) / 100));
-    const pad = Math.max(14, Math.round(Math.min(width, height) * 0.032));
-
-    ctx.save();
-    ctx.globalAlpha = opacity;
-
-    if (hasImageWm && wm.imageDataUrl) {
-      const logo = await loadImageElement(
-        wm.imageDataUrl,
-        wm.imageDataUrl.startsWith("http")
-      );
-      const targetHeight = Math.max(24, Math.round(height * 0.14 * scale));
-      const ratio = logo.naturalWidth && logo.naturalHeight ? logo.naturalWidth / logo.naturalHeight : 1;
-      const drawH = Math.min(targetHeight, height - pad * 2);
-      const drawW = Math.min(Math.round(drawH * ratio), width * 0.72);
-      const finalH = ratio > 0 ? Math.round(drawW / ratio) : drawH;
-      const { x, y } = getCanvasCoords(pos, width, height, drawW, finalH, pad);
-      ctx.drawImage(logo, x, y, drawW, finalH);
-    } else if (hasTextWm) {
-      const fontSize = Math.max(14, Math.round(Math.min(width, height) * 0.042 * scale));
-      const text = wm.text.trim();
-      const hasRtl = /[\u0600-\u06FF\u0750-\u077F]/.test(text);
-      ctx.font = `700 ${fontSize}px sans-serif`;
-      ctx.textBaseline = "top";
-      ctx.direction = hasRtl ? "rtl" : "ltr";
-      ctx.textAlign = "left";
-      const metrics = ctx.measureText(text);
-      const padX = Math.max(10, Math.round(fontSize * 0.65));
-      const padY = Math.max(6, Math.round(fontSize * 0.35));
-      const boxW = Math.ceil(metrics.width + padX * 2);
-      const boxH = Math.ceil(fontSize * 1.25 + padY * 2);
-      const { x, y } = getCanvasCoords(pos, width, height, boxW, boxH, pad);
-
-      ctx.fillStyle = "rgba(15, 23, 42, 0.68)";
-      const radius = Math.min(10, Math.round(boxH * 0.24));
-      ctx.beginPath();
-      ctx.roundRect(x, y, boxW, boxH, radius);
-      ctx.fill();
-
-      ctx.fillStyle = "#ffffff";
-      ctx.fillText(text, x + padX, y + padY);
-    }
-
-    ctx.restore();
-    return { dataUrl: canvas.toDataURL("image/jpeg", 0.92), applied: true };
-  } catch {
-    return { dataUrl: baseDataUrl, applied: false };
-  }
-}
+import { PublishedPostsHistory } from "./publishCenter/PublishedPostsHistory";
+import {
+  applyWatermarkToImageDataUrl,
+  MAX_UPLOAD_BYTES,
+} from "./publishCenter/watermarkCanvas";
 
 interface PublishCenterProps {
   botName: string;
@@ -167,14 +60,6 @@ interface PublishCenterProps {
   onGoToChannels: () => void;
   onGoToBotSetup: () => void;
 }
-
-const STATUS_LABELS: Record<PublishedPostDoc["status"], { text: string; cls: string }> = {
-  PUBLISHED: { text: "منتشرشده", cls: "text-emerald-700" },
-  EDITED: { text: "ویرایش‌شده", cls: "text-sky-700" },
-  DRAFT: { text: "پیش‌نویس", cls: "text-slate-600" },
-  DELETED: { text: "حذف‌شده", cls: "text-slate-400" },
-  FAILED: { text: "ناموفق", cls: "text-red-600" },
-};
 
 export const PublishCenter: React.FC<PublishCenterProps> = ({
   botName,
@@ -2449,150 +2334,32 @@ export const PublishCenter: React.FC<PublishCenterProps> = ({
       </section>
 
       {/* Real Published Posts History */}
-      <section className="rounded-xl border border-slate-200 bg-white p-6">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-bold text-slate-900">گزارش و مدیریت پیام‌های منتشرشده</h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              ویرایش یا حذف روی پیام‌های منتشرشده، مستقیماً در کانال تلگرام نیز اعمال می‌شود.
-            </p>
-          </div>
-          <div className="inline-flex rounded-lg bg-slate-100 p-1">
-            {(["ALL", "PUBLISHED", "DRAFT", "EDITED", "FAILED"] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setFilterStatus(st)}
-                className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold ${
-                  filterStatus === st
-                    ? "bg-white text-slate-900 shadow-xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                {st === "ALL" ? "همه" : STATUS_LABELS[st].text}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {filteredPosts.length === 0 ? (
-          <p className="py-6 text-center text-sm text-slate-500">
-            هیچ پیامی در این بخش ثبت نشده است.
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[680px] text-right text-sm">
-              <thead>
-                <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
-                  <th className="py-2">کانال</th>
-                  <th className="py-2 pr-3">خلاصه پیام</th>
-                  <th className="py-2 pr-3">شماره تلگرام</th>
-                  <th className="py-2 pr-3">وضعیت</th>
-                  <th className="w-36 py-2 pr-3 text-left">عملیات</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredPosts.map((post) => {
-                  const st = STATUS_LABELS[post.status];
-                  return (
-                    <tr key={post.id} className="hover:bg-slate-50/60">
-                      <td className="py-3">
-                        <div className="font-semibold text-slate-900">{post.channelName}</div>
-                        <div className="font-mono text-xs text-slate-500" dir="ltr">
-                          {post.chatId}
-                        </div>
-                      </td>
-                      <td className="max-w-md py-3 pr-3">
-                        <div className="flex items-center gap-2.5">
-                          {post.mediaType === "photo" && post.mediaUrl ? (
-                            <img
-                              src={post.mediaUrl}
-                              alt="پیش‌نمایش تصویر"
-                              referrerPolicy="no-referrer"
-                              className="h-9 w-12 shrink-0 rounded border border-slate-200 object-cover"
-                            />
-                          ) : post.mediaType === "video" ? (
-                            <div className="flex h-9 w-12 shrink-0 items-center justify-center rounded border border-slate-200 bg-slate-100 text-slate-600">
-                              <Video className="h-4 w-4" />
-                            </div>
-                          ) : null}
-                          <div className="min-w-0">
-                            <p className="truncate text-slate-700">
-                              {post.mediaType === "photo" ? "عکس · " : post.mediaType === "video" ? "ویدیو · " : ""}
-                              {post.formattedText}
-                            </p>
-                            {post.errorMessage && (
-                              <p className="mt-0.5 truncate text-xs text-red-600">{post.errorMessage}</p>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-3 pr-3 font-mono text-xs tabular-nums text-slate-500">
-                        {post.telegramMessageId > 0 ? `#${post.telegramMessageId}` : "—"}
-                      </td>
-                      <td className={`py-3 pr-3 text-xs font-semibold ${st.cls}`}>{st.text}</td>
-                      <td className="py-3 pr-3 text-left">
-                        {post.status !== "DELETED" && (
-                          <div className="inline-flex items-center gap-1">
-                            {post.status === "DRAFT" && botConfigured && (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void handlePublishDraft(post)}
-                                title="انتشار در تلگرام"
-                                className="rounded p-1.5 text-sky-700 hover:bg-sky-50"
-                              >
-                                <Send className="h-4 w-4" />
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => {
-                                const initType =
-                                  post.mediaType === "photo" || post.mediaType === "video"
-                                    ? post.mediaType
-                                    : null;
-                                const initUrl = post.mediaUrl || "";
-                                setEditingPost(post);
-                                setEditText(
-                                  post.formattedText === "[تصویر ارسالی]" ||
-                                    post.formattedText === "[ویدیوی ارسالی]"
-                                    ? ""
-                                    : post.formattedText
-                                );
-                                setEditMediaType(initType);
-                                setEditMediaData(initUrl);
-                                setEditMediaUrlInput("");
-                                setEditMediaName("");
-                                setEditMediaChanged(false);
-                                setEditMediaRemoved(false);
-                              }}
-                              title="ویرایش پیام"
-                              className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                            >
-                              <Pencil className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleDeletePost(post)}
-                              title="حذف از تلگرام"
-                              className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      <PublishedPostsHistory
+        filterStatus={filterStatus}
+        onChangeFilter={setFilterStatus}
+        filteredPosts={filteredPosts}
+        botConfigured={botConfigured}
+        busy={busy}
+        onPublishDraft={(post) => void handlePublishDraft(post)}
+        onStartEdit={(post) => {
+          const initType =
+            post.mediaType === "photo" || post.mediaType === "video" ? post.mediaType : null;
+          const initUrl = post.mediaUrl || "";
+          setEditingPost(post);
+          setEditText(
+            post.formattedText === "[تصویر ارسالی]" || post.formattedText === "[ویدیوی ارسالی]"
+              ? ""
+              : post.formattedText
+          );
+          setEditMediaType(initType);
+          setEditMediaData(initUrl);
+          setEditMediaUrlInput("");
+          setEditMediaName("");
+          setEditMediaChanged(false);
+          setEditMediaRemoved(false);
+        }}
+        onDeletePost={(post) => void handleDeletePost(post)}
+      />
 
       {/* Edit post modal (with photo/video preview & media editing) */}
       {editingPost && (

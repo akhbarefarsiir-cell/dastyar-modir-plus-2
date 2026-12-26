@@ -87,8 +87,15 @@ import {
   type ReportRangeKey,
   type RuntimeRelayOutcome,
 } from "../telegramRuntime.js";
+import {
+  buildSocialConfiguredMap,
+  relaysSubRouter,
+} from "./studio/relays.routes.js";
+import { schedulesSubRouter } from "./studio/schedules.routes.js";
 
 export const studioRouter = Router();
+studioRouter.use(relaysSubRouter);
+studioRouter.use(schedulesSubRouter);
 
 const SEND_WINDOW_MS = 60_000;
 const MAX_SENDS_PER_WINDOW = 15;
@@ -115,8 +122,6 @@ const VALID_EXTENDED_MESSENGERS = new Set<ExtendedMessengerKey>([
   "twitter",
   "virasty",
 ]);
-
-const VALID_SCHEDULE_KINDS = new Set<ScheduleKind>(["delay", "once", "recurring"]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -184,25 +189,6 @@ function sanitizeWatermarkInput(raw: unknown): WatermarkConfig | null {
   };
 }
 
-function isValidDomesticMessenger(value: unknown): value is DomesticMessengerKey {
-  return typeof value === "string" && (DOMESTIC_MESSENGERS as string[]).includes(value);
-}
-
-function isValidSocialPlatform(value: unknown): value is SocialPlatformKey {
-  return typeof value === "string" && (SOCIAL_PLATFORMS as string[]).includes(value);
-}
-
-function buildSocialConfiguredMap(): Record<SocialPlatformKey, boolean> {
-  return {
-    instagram: getSocialTokenConfigured("instagram"),
-    youtube: getSocialTokenConfigured("youtube"),
-    aparat: getSocialTokenConfigured("aparat"),
-    tiktok: getSocialTokenConfigured("tiktok"),
-    twitter: getSocialTokenConfigured("twitter"),
-    virasty: getSocialTokenConfigured("virasty"),
-  };
-}
-
 // Public read-only status (never leaks tokens or secrets)
 studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
   let apiHost = "api.telegram.org";
@@ -240,125 +226,7 @@ studioRouter.get("/telegram/status", (_req: Request, res: Response) => {
   });
 });
 
-// Masked server-side domestic messenger gateway credentials (admin only; never leaks raw tokens)
-studioRouter.get("/relays/credentials", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {
-  res.json({ ok: true, credentials: getRelayCredentialsSummary() });
-});
 
-studioRouter.post("/relays/credentials", requireFirebaseAdmin, (req: FirebaseAuthRequest, res: Response) => {
-  const key = req.body?.key;
-  if (!isValidDomesticMessenger(key)) {
-    res.status(422).json({ ok: false, error: "پیام‌رسان انتخاب‌شده معتبر نیست." });
-    return;
-  }
-
-  const clearToken = req.body?.clearToken === true;
-  const token = typeof req.body?.token === "string" ? req.body.token.trim() : undefined;
-  const relayUrlRaw = typeof req.body?.relayUrl === "string" ? req.body.relayUrl.trim() : undefined;
-
-  if (token && token.length > 300) {
-    res.status(422).json({ ok: false, error: "طول توکن بیش از حد مجاز است." });
-    return;
-  }
-  if (relayUrlRaw && safeExternalUrl(relayUrlRaw) === null) {
-    res.status(422).json({
-      ok: false,
-      error: "نشانی سرویس انتقال (Worker URL) باید یک آدرس معتبر https:// یا http:// باشد.",
-    });
-    return;
-  }
-
-  const credential = setRelayCredentials(key, {
-    token,
-    clearToken,
-    relayUrl: relayUrlRaw,
-  });
-
-  res.json({
-    ok: true,
-    credential,
-    relaysConfigured: {
-      rubika: getRelayTokenConfigured("rubika"),
-      bale: getRelayTokenConfigured("bale"),
-      eitaa: getRelayTokenConfigured("eitaa"),
-      soroush: getRelayTokenConfigured("soroush"),
-      igap: getRelayTokenConfigured("igap"),
-    },
-  });
-});
-
-studioRouter.post("/relays/test", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
-  const key = req.body?.key;
-  const target = typeof req.body?.target === "string" ? req.body.target.trim() : "";
-  if (!isValidDomesticMessenger(key)) {
-    res.status(422).json({ ok: false, error: "پیام‌رسان انتخاب‌شده معتبر نیست." });
-    return;
-  }
-  if (!target || target.length > 120) {
-    res.status(422).json({ ok: false, error: "شناسه کانال مقصد در پیام‌رسان را وارد کنید." });
-    return;
-  }
-
-  const outcome = await testDomesticRelayConnection({ key, target });
-  res.status(outcome.ok ? 200 : 400).json({ ok: outcome.ok, outcome });
-});
-
-// Masked server-side social & video platform credentials (admin only; never leaks raw tokens)
-studioRouter.get("/social/credentials", requireFirebaseAdmin, (_req: FirebaseAuthRequest, res: Response) => {
-  res.json({ ok: true, credentials: getSocialCredentialsSummary() });
-});
-
-studioRouter.post("/social/credentials", requireFirebaseAdmin, (req: FirebaseAuthRequest, res: Response) => {
-  const key = req.body?.key;
-  if (!isValidSocialPlatform(key)) {
-    res.status(422).json({ ok: false, error: "پلتفرم انتخاب‌شده معتبر نیست." });
-    return;
-  }
-
-  const clearToken = req.body?.clearToken === true;
-  const token = typeof req.body?.token === "string" ? req.body.token.trim() : undefined;
-  const relayUrlRaw = typeof req.body?.relayUrl === "string" ? req.body.relayUrl.trim() : undefined;
-
-  if (token && token.length > 500) {
-    res.status(422).json({ ok: false, error: "طول توکن بیش از حد مجاز است." });
-    return;
-  }
-  if (relayUrlRaw && safeExternalUrl(relayUrlRaw) === null) {
-    res.status(422).json({
-      ok: false,
-      error: "نشانی سرویس انتقال (Worker URL) باید یک آدرس معتبر https:// یا http:// باشد.",
-    });
-    return;
-  }
-
-  const credential = setSocialCredentials(key, {
-    token,
-    clearToken,
-    relayUrl: relayUrlRaw,
-  });
-
-  res.json({
-    ok: true,
-    credential,
-    socialConfigured: buildSocialConfiguredMap(),
-  });
-});
-
-studioRouter.post("/social/test", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
-  const key = req.body?.key;
-  const target = typeof req.body?.target === "string" ? req.body.target.trim() : "";
-  if (!isValidSocialPlatform(key)) {
-    res.status(422).json({ ok: false, error: "پلتفرم انتخاب‌شده معتبر نیست." });
-    return;
-  }
-  if (!target || target.length > 160) {
-    res.status(422).json({ ok: false, error: "شناسه مقصد در پلتفرم را وارد کنید." });
-    return;
-  }
-
-  const outcome = await testSocialConnection({ key, target });
-  res.status(outcome.ok ? 200 : 400).json({ ok: outcome.ok, outcome });
-});
 
 // Live Bot identity + webhook status via real Telegram Bot API (requires signed-in user)
 studioRouter.get("/telegram/me", requireFirebaseAuth, async (_req: FirebaseAuthRequest, res: Response) => {
@@ -1529,129 +1397,7 @@ studioRouter.post("/telegram/delete-message", requireFirebaseAuth, async (req: F
   res.json({ ok: true });
 });
 
-// Delayed, scheduled & recurring publish job queue
-studioRouter.get("/scheduler/jobs", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
-  const jobs = listScheduledJobs({
-    ownerUid: req.firebaseUser!.uid,
-    isAdmin: req.firebaseUser!.isAdmin,
-  });
-  res.json({ ok: true, jobs });
-});
 
-studioRouter.post("/scheduler/jobs", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
-  const kindRaw = req.body?.kind;
-  const kind: ScheduleKind = VALID_SCHEDULE_KINDS.has(kindRaw) ? kindRaw : "delay";
-  const channelIds = Array.isArray(req.body?.channelIds)
-    ? req.body.channelIds.filter((id: unknown): id is string => typeof id === "string").slice(0, 25)
-    : [];
-  const rawText = typeof req.body?.rawText === "string" ? req.body.rawText : "";
-  const mediaTypeRaw = req.body?.mediaType;
-  const mediaType =
-    mediaTypeRaw === "photo" || mediaTypeRaw === "video" || mediaTypeRaw === "document"
-      ? mediaTypeRaw
-      : undefined;
-  const mediaUrl = typeof req.body?.mediaUrl === "string" ? req.body.mediaUrl.trim() : undefined;
-  if (mediaUrl) {
-    const validDataUrl = /^data:(image\/(png|jpeg|jpg|webp|gif)|video\/(mp4|quicktime));base64,[A-Za-z0-9+/=]+$/i.test(
-      mediaUrl
-    );
-    if (!validDataUrl && safeExternalUrl(mediaUrl) === null && !isStoredMediaPath(mediaUrl)) {
-      res.status(422).json({ ok: false, error: "نشانی یا فرمت فایل رسانه معتبر نیست." });
-      return;
-    }
-  }
-
-  const delayNum = Number(req.body?.delayMinutes);
-  const repeatNum = Number(req.body?.repeatIntervalMinutes);
-  const repeatEveryNum = Number(req.body?.repeatEvery);
-  const weekdayNum = Number(req.body?.scheduledWeekday);
-  const tzOffsetNum = Number(req.body?.timezoneOffsetMinutes);
-  const maxRunsNum = Number(req.body?.maxRuns);
-
-  const rawRepeatUnit = req.body?.repeatUnit;
-  const repeatUnit: RepeatScheduleUnit | undefined =
-    rawRepeatUnit === "minutes" ||
-    rawRepeatUnit === "hours" ||
-    rawRepeatUnit === "days" ||
-    rawRepeatUnit === "weeks" ||
-    rawRepeatUnit === "daily_time" ||
-    rawRepeatUnit === "weekly_time"
-      ? rawRepeatUnit
-      : undefined;
-
-  const created = createScheduledJob({
-    workspaceId: typeof req.body?.workspaceId === "string" ? req.body.workspaceId.trim().slice(0, 64) : "default",
-    ownerUid: req.firebaseUser!.uid,
-    channelIds,
-    rawText,
-    mediaType,
-    mediaUrl,
-    boldFirstLine: typeof req.body?.boldFirstLine === "boolean" ? req.body.boldFirstLine : undefined,
-    kind,
-    delayMinutes: Number.isFinite(delayNum) ? delayNum : undefined,
-    runAt: typeof req.body?.runAt === "string" ? req.body.runAt : undefined,
-    repeatIntervalMinutes: Number.isFinite(repeatNum) ? repeatNum : undefined,
-    repeatUnit,
-    repeatEvery: Number.isFinite(repeatEveryNum) ? repeatEveryNum : undefined,
-    scheduledTime: typeof req.body?.scheduledTime === "string" ? req.body.scheduledTime.trim().slice(0, 8) : undefined,
-    scheduledWeekday: Number.isFinite(weekdayNum) ? weekdayNum : undefined,
-    timezoneOffsetMinutes: Number.isFinite(tzOffsetNum) ? tzOffsetNum : undefined,
-    maxRuns: Number.isFinite(maxRunsNum) && maxRunsNum > 0 ? maxRunsNum : null,
-  });
-
-  if (!created.ok || !created.job) {
-    res.status(422).json({ ok: false, error: created.error || "ثبت زمان‌بندی ناموفق بود." });
-    return;
-  }
-
-  res.status(201).json({ ok: true, job: created.job });
-});
-
-studioRouter.patch("/scheduler/jobs/:id", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
-  const id = String(req.params.id || "").trim();
-  const existing = getScheduledJobById(id);
-  if (!existing) {
-    res.status(404).json({ ok: false, error: "کار زمان‌بندی‌شده یافت نشد." });
-    return;
-  }
-  if (!req.firebaseUser!.isAdmin && existing.ownerUid !== req.firebaseUser!.uid) {
-    res.status(403).json({ ok: false, error: "شما مجاز به تغییر این کار زمان‌بندی‌شده نیستید." });
-    return;
-  }
-  const paused = typeof req.body?.paused === "boolean" ? req.body.paused : undefined;
-  const updated = toggleScheduledJob(id, paused);
-  res.json({ ok: true, job: updated });
-});
-
-studioRouter.post("/scheduler/jobs/:id/run", requireFirebaseAuth, async (req: FirebaseAuthRequest, res: Response) => {
-  const id = String(req.params.id || "").trim();
-  const existing = getScheduledJobById(id);
-  if (!existing) {
-    res.status(404).json({ ok: false, error: "کار زمان‌بندی‌شده یافت نشد." });
-    return;
-  }
-  if (!req.firebaseUser!.isAdmin && existing.ownerUid !== req.firebaseUser!.uid) {
-    res.status(403).json({ ok: false, error: "شما مجاز به اجرای این کار زمان‌بندی‌شده نیستید." });
-    return;
-  }
-  const updated = await runScheduledJobNow(id);
-  res.json({ ok: true, job: updated });
-});
-
-studioRouter.delete("/scheduler/jobs/:id", requireFirebaseAuth, (req: FirebaseAuthRequest, res: Response) => {
-  const id = String(req.params.id || "").trim();
-  const existing = getScheduledJobById(id);
-  if (!existing) {
-    res.status(404).json({ ok: false, error: "کار زمان‌بندی‌شده یافت نشد." });
-    return;
-  }
-  if (!req.firebaseUser!.isAdmin && existing.ownerUid !== req.firebaseUser!.uid) {
-    res.status(403).json({ ok: false, error: "شما مجاز به حذف این کار زمان‌بندی‌شده نیستید." });
-    return;
-  }
-  deleteScheduledJob(id);
-  res.json({ ok: true });
-});
 
 // Sync active live bot webhook config snapshot from the verified admin dashboard
 studioRouter.post("/bot-runtime/sync", requireFirebaseAdmin, async (req: FirebaseAuthRequest, res: Response) => {

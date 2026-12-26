@@ -48,9 +48,10 @@
 - [ ] **P2-8: یکپارچه‌سازی نهایی لایه داده (انتقال عملی از JSON/Firestore به DB هاست مقصد)** — نیازمند تصمیم و راه‌اندازی پایگاه داده نهایی روی هاست.
 
 ### P3 — بهینه‌سازی و تفکیک تدریجی فایل‌های بزرگ
-- [~] **P3-1: تفکیک تدریجی `src/telegramRuntime.ts`** — ماژول‌های `src/runtime/secretsStore.ts` و `src/runtime/mediaStore.ts` با تست مستقل استخراج و متصل شدند؛ گام بعدی: `scheduler.ts` و `relayDispatch.ts`.
-- [ ] **P3-2: تفکیک تدریجی `src/client/components/SmartRoutingPanel.tsx` و `PublishCenter.tsx`**.
-- [ ] **P3-3: تفکیک تدریجی `src/routes/studio.ts` و `src/client/firestoreService.ts`**.
+- [~] **P3-1: تفکیک تدریجی `src/telegramRuntime.ts`** — ماژول‌های `src/runtime/secretsStore.ts`، `src/runtime/mediaStore.ts`، `src/runtime/scheduler.ts` و `src/runtime/relayDispatch.ts` با تست مستقل استخراج و متصل شدند.
+- [~] **P3-2: تفکیک تدریجی `SmartRoutingPanel.tsx` و `PublishCenter.tsx`** — ماژول‌های `smartRouting/routingHelpers.ts`، `smartRouting/RoutingSimulatorSection.tsx`، `publishCenter/watermarkCanvas.ts` و `publishCenter/PublishedPostsHistory.tsx` استخراج و متصل شدند.
+- [~] **P3-3: تفکیک تدریجی `src/routes/studio.ts` و `src/client/firestoreService.ts`** — مسیرهای رله و زمان‌بندی در `src/routes/studio/{relays,schedules}.routes.ts` و تایپ‌ها/پلن‌های مشترک در `src/client/firestore/types.ts` استخراج شدند.
+- [x] **P3-5: تست کامل چرخه یکتایی پرداخت آبان‌گیت‌وی (فاز ۵)** — بررسی Verify سمت سرور، رد تراکنش نامعتبر و عدم پردازش مجدد Callback تکراری.
 - [ ] **P3-4: پاک‌سازی فایل‌ها و مهارت‌های قدیمی پایتون** — فقط پس از تأیید صریح مالک پروژه انجام شود.
 
 ---

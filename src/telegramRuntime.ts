@@ -17,6 +17,19 @@ import {
   type PlatformSecretsStore,
 } from "./runtime/secretsStore.js";
 import {
+  sendToSingleDomesticRelay as sendToSingleDomesticRelayCore,
+  sendToSingleSocialPlatform as sendToSingleSocialPlatformCore,
+  testSingleSocialConnection,
+} from "./runtime/relayDispatch.js";
+import {
+  advanceJobAfterRun,
+  computeScheduleTiming,
+  getDueScheduledJobs,
+  loadScheduledJobsFromFile,
+  saveScheduledJobsToFile,
+  type ScheduledJobRecord,
+} from "./runtime/scheduler.js";
+import {
   applyChannelWatermarkToMedia,
   decodeDataUrlBuffer,
   resolveMediaBuffer,
@@ -1135,214 +1148,11 @@ async function sendToSingleDomesticRelay(options: {
   mediaKind?: "photo" | "video" | "animation" | "document";
   mediaBuffer?: MediaBufferAttachment;
 }): Promise<RuntimeRelayOutcome> {
-  const { key, targetChatId, text, parseMode, mediaKind, mediaBuffer } = options;
-  const label = DOMESTIC_GUIDE_MAP[key]?.nameFa || key;
-  const token = getEffectiveRelayToken(key);
-  const customWorkerUrl = (relaySecrets.relayUrls[key] || "").trim();
-
-  if (key === "bale" || key === "soroush") {
-    if (!token) {
-      return {
-        key,
-        messenger: label,
-        ok: false,
-        detail: "توکن ربات این پیام‌رسان تنظیم نشده است.",
-      };
-    }
-    const baseUrl =
-      customWorkerUrl || (key === "bale" ? "https://tapi.bale.ir" : "https://bot.splus.ir");
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15_000);
-      let res: Response;
-      if (mediaBuffer && (mediaKind === "photo" || mediaKind === "video" || mediaKind === "document")) {
-        const method =
-          mediaKind === "video" ? "sendVideo" : mediaKind === "document" ? "sendDocument" : "sendPhoto";
-        const field = mediaKind === "video" ? "video" : mediaKind === "document" ? "document" : "photo";
-        const form = new FormData();
-        form.append("chat_id", targetChatId);
-        form.append(
-          field,
-          new Blob([new Uint8Array(mediaBuffer.buffer)], { type: mediaBuffer.mime }),
-          mediaBuffer.filename
-        );
-        if (text.trim()) {
-          form.append("caption", text.slice(0, 1024));
-          if (parseMode === "HTML") form.append("parse_mode", "HTML");
-        }
-        res = await fetch(`${baseUrl}/bot${encodeURIComponent(token)}/${method}`, {
-          method: "POST",
-          body: form,
-          signal: controller.signal,
-        });
-      } else {
-        res = await fetch(`${baseUrl}/bot${encodeURIComponent(token)}/sendMessage`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            chat_id: targetChatId,
-            text,
-            parse_mode: parseMode === "HTML" ? "HTML" : undefined,
-          }),
-          signal: controller.signal,
-        });
-      }
-      clearTimeout(timer);
-      return {
-        key,
-        messenger: label,
-        ok: res.ok,
-        detail: res.ok ? "ارسال شد" : `خطای درگاه (${res.status})`,
-      };
-    } catch {
-      return {
-        key,
-        messenger: label,
-        ok: false,
-        detail: "خطای ارتباط با سرور پیام‌رسان",
-      };
-    }
-  }
-
-  if (key === "eitaa") {
-    if (!token) {
-      return {
-        key,
-        messenger: label,
-        ok: false,
-        detail: "توکن ایتایار تنظیم نشده است.",
-      };
-    }
-    const cleanTarget = targetChatId.replace(/^@/, "").trim();
-    const baseUrl = customWorkerUrl || "https://eitaayar.ir";
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 18_000);
-      let res: Response;
-      if (customWorkerUrl && customWorkerUrl !== "https://eitaayar.ir") {
-        res = await fetch(customWorkerUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            messenger: "eitaa",
-            token,
-            chatId: cleanTarget,
-            text,
-            parseMode,
-          }),
-          signal: controller.signal,
-        });
-      } else if (mediaBuffer) {
-        const form = new FormData();
-        form.append("chat_id", cleanTarget);
-        form.append(
-          "file",
-          new Blob([new Uint8Array(mediaBuffer.buffer)], { type: mediaBuffer.mime }),
-          mediaBuffer.filename
-        );
-        if (text.trim()) {
-          form.append("caption", text);
-        }
-        res = await fetch(`${baseUrl}/api/${encodeURIComponent(token)}/sendFile`, {
-          method: "POST",
-          body: form,
-          signal: controller.signal,
-        });
-      } else {
-        res = await fetch(`${baseUrl}/api/${encodeURIComponent(token)}/sendMessage`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            chat_id: cleanTarget,
-            text,
-          }),
-          signal: controller.signal,
-        });
-      }
-      clearTimeout(timer);
-      return {
-        key,
-        messenger: label,
-        ok: res.ok,
-        detail: res.ok ? "ارسال شد" : `خطای ایتایار (${res.status})`,
-      };
-    } catch {
-      return {
-        key,
-        messenger: label,
-        ok: false,
-        detail: "خطای ارتباط با سرور ایتا",
-      };
-    }
-  }
-
-  // Rubika / iGap: use native Metadata/TextSigns adapters directly when no custom Worker URL is set
-  if (!customWorkerUrl) {
-    if (key === "rubika" && token) {
-      const direct = await sendRubikaDirectMessage({
-        token,
-        chatId: targetChatId,
-        htmlOrText: text,
-        parseMode,
-      });
-      return { key, messenger: label, ok: direct.ok, detail: direct.detail };
-    }
-    if (key === "igap" && token) {
-      const direct = await sendIgapDirectMessage({
-        token,
-        chatId: targetChatId,
-        htmlOrText: text,
-        parseMode,
-      });
-      return { key, messenger: label, ok: direct.ok, detail: direct.detail };
-    }
-    return {
-      key,
-      messenger: label,
-      ok: false,
-      detail: token
-        ? "نشانی سرویس انتقال (Worker URL) وارد نشده است."
-        : "توکن و نشانی سرویس انتقال ثبت نشده است.",
-    };
-  }
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15_000);
-    const payload: Record<string, unknown> = {
-      messenger: key,
-      token,
-      chatId: targetChatId.trim(),
-      text,
-      parseMode,
-    };
-    if (mediaBuffer && mediaBuffer.buffer.length <= 4 * 1024 * 1024) {
-      payload.mediaType = mediaKind || "photo";
-      payload.mediaFilename = mediaBuffer.filename;
-      payload.mediaMime = mediaBuffer.mime;
-      payload.mediaBase64 = mediaBuffer.buffer.toString("base64");
-    }
-    const res = await fetch(customWorkerUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    return {
-      key,
-      messenger: label,
-      ok: res.ok,
-      detail: res.ok ? "ارسال شد" : `خطای سرویس انتقال (${res.status})`,
-    };
-  } catch {
-    return {
-      key,
-      messenger: label,
-      ok: false,
-      detail: "خطای ارتباط با سرویس انتقال",
-    };
-  }
+  return sendToSingleDomesticRelayCore({
+    ...options,
+    token: getEffectiveRelayToken(options.key),
+    customWorkerUrl: (relaySecrets.relayUrls[options.key] || "").trim(),
+  });
 }
 
 export async function dispatchDomesticRelays(options: {
@@ -1396,12 +1206,6 @@ export async function testDomesticRelayConnection(options: {
 // ---------------------------------------------------------------------------
 // Social & Video Platform Connectors (Instagram, YouTube, Aparat, TikTok, X, Virasty)
 // ---------------------------------------------------------------------------
-function truncateForTwitter(rawPlain: string): string {
-  const normalized = rawPlain.replace(/\n{3,}/g, "\n\n").trim();
-  if (normalized.length <= 280) return normalized;
-  return `${normalized.slice(0, 277).trimEnd()}…`;
-}
-
 async function sendToSingleSocialPlatform(options: {
   key: SocialPlatformKey;
   target: string;
@@ -1411,163 +1215,11 @@ async function sendToSingleSocialPlatform(options: {
   mediaBuffer?: MediaBufferAttachment;
   mediaUrl?: string;
 }): Promise<RuntimeRelayOutcome> {
-  const { key, target, text, titleLine, mediaKind, mediaBuffer, mediaUrl } = options;
-  const guide = SOCIAL_GUIDE_MAP[key];
-  const label = guide?.nameFa || key;
-  const token = getEffectiveSocialToken(key);
-  const customWorkerUrl = (socialSecrets.relayUrls[key] || "").trim();
-
-  if (guide.requiresMedia === "video" && mediaKind !== "video") {
-    return {
-      key,
-      messenger: label,
-      ok: false,
-      detail: `${label} فقط محتوای ویدیویی می‌پذیرد (ویدیو ضمیمه نشده است).`,
-    };
-  }
-  if (guide.requiresMedia === "photo_or_video" && mediaKind !== "photo" && mediaKind !== "video") {
-    return {
-      key,
-      messenger: label,
-      ok: false,
-      detail: `${label} بدون عکس یا ویدیو امکان انتشار متن خالی ندارد.`,
-    };
-  }
-
-  if (customWorkerUrl) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 20_000);
-      const payload: Record<string, unknown> = {
-        platform: key,
-        token,
-        target: target.trim(),
-        title: titleLine,
-        text: key === "twitter" ? truncateForTwitter(text) : text.slice(0, guide.maxTextLength),
-        mediaUrl: mediaUrl && safeExternalUrl(mediaUrl) ? mediaUrl : undefined,
-      };
-      if (mediaBuffer && mediaBuffer.buffer.length <= 4 * 1024 * 1024) {
-        payload.mediaType = mediaKind || "photo";
-        payload.mediaFilename = mediaBuffer.filename;
-        payload.mediaMime = mediaBuffer.mime;
-        payload.mediaBase64 = mediaBuffer.buffer.toString("base64");
-      }
-      const res = await fetch(customWorkerUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      return {
-        key,
-        messenger: label,
-        ok: res.ok,
-        detail: res.ok ? "منتشر شد" : `خطای Worker (${res.status})`,
-      };
-    } catch {
-      return {
-        key,
-        messenger: label,
-        ok: false,
-        detail: "خطای ارتباط با Worker پلتفرم",
-      };
-    }
-  }
-
-  if (!token) {
-    return {
-      key,
-      messenger: label,
-      ok: false,
-      detail: `توکن (${guide.envName}) یا Worker URL تنظیم نشده است.`,
-    };
-  }
-
-  if (key === "twitter") {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15_000);
-      const tweetText = truncateForTwitter(text);
-      const res = await fetch("https://api.x.com/2/tweets", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ text: tweetText }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      return {
-        key,
-        messenger: label,
-        ok: res.ok,
-        detail: res.ok ? "توییت ارسال شد" : `خطای X API (${res.status})`,
-      };
-    } catch {
-      return { key, messenger: label, ok: false, detail: "خطای ارتباط با X API" };
-    }
-  }
-
-  if (key === "instagram") {
-    const publicMedia = mediaUrl && safeExternalUrl(mediaUrl);
-    if (!publicMedia) {
-      return {
-        key,
-        messenger: label,
-        ok: false,
-        detail: "برای Graph API مستقیم اینستاگرام بدون Worker، نشانی عمومی https رسانه لازم است.",
-      };
-    }
-    try {
-      const igUserId = encodeURIComponent(target.replace(/^@/, "").trim());
-      const createRes = await fetch(`https://graph.facebook.com/v20.0/${igUserId}/media`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(mediaKind === "video"
-            ? { media_type: "REELS", video_url: publicMedia }
-            : { image_url: publicMedia }),
-          caption: text.slice(0, 2200),
-          access_token: token,
-        }),
-      });
-      const createData = (await createRes.json()) as { id?: string; error?: { message?: string } };
-      if (!createRes.ok || !createData.id) {
-        return {
-          key,
-          messenger: label,
-          ok: false,
-          detail: createData.error?.message || `خطای Meta (${createRes.status})`,
-        };
-      }
-      const pubRes = await fetch(`https://graph.facebook.com/v20.0/${igUserId}/media_publish`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          creation_id: createData.id,
-          access_token: token,
-        }),
-      });
-      return {
-        key,
-        messenger: label,
-        ok: pubRes.ok,
-        detail: pubRes.ok ? "در اینستاگرام منتشر شد" : `خطای انتشار Meta (${pubRes.status})`,
-      };
-    } catch {
-      return { key, messenger: label, ok: false, detail: "خطای ارتباط با Meta Graph API" };
-    }
-  }
-
-  // YouTube / Aparat / TikTok / Virasty require an upload Worker URL alongside token for multipart/OAuth upload orchestration
-  return {
-    key,
-    messenger: label,
-    ok: false,
-    detail: `برای آپلود ${mediaKind === "video" ? "ویدیو" : "پست"} به ${label}، آدرس Worker واسط را هم ثبت کنید.`,
-  };
+  return sendToSingleSocialPlatformCore({
+    ...options,
+    token: getEffectiveSocialToken(options.key),
+    customWorkerUrl: (socialSecrets.relayUrls[options.key] || "").trim(),
+  });
 }
 
 export async function dispatchSocialRelays(options: {
@@ -1622,86 +1274,11 @@ export async function testSocialConnection(options: {
   key: SocialPlatformKey;
   target: string;
 }): Promise<RuntimeRelayOutcome> {
-  const { key, target } = options;
-  const guide = SOCIAL_GUIDE_MAP[key];
-  const token = getEffectiveSocialToken(key);
-  const customWorkerUrl = (socialSecrets.relayUrls[key] || "").trim();
-
-  if (!token && !customWorkerUrl) {
-    return {
-      key,
-      messenger: guide.nameFa,
-      ok: false,
-      detail: `توکن (${guide.envName}) یا Worker URL تنظیم نشده است.`,
-    };
-  }
-
-  if (customWorkerUrl) {
-    try {
-      const res = await fetch(customWorkerUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          platform: key,
-          action: "ping",
-          token,
-          target: target.trim(),
-        }),
-      });
-      return {
-        key,
-        messenger: guide.nameFa,
-        ok: res.ok,
-        detail: res.ok ? "Worker در دسترس و آماده است" : `پاسخ ناموفق Worker (${res.status})`,
-      };
-    } catch {
-      return { key, messenger: guide.nameFa, ok: false, detail: "اتصال به Worker ناموفق بود." };
-    }
-  }
-
-  if (key === "instagram" && token) {
-    try {
-      const igUserId = encodeURIComponent(target.replace(/^@/, "").trim());
-      const res = await fetch(
-        `https://graph.facebook.com/v20.0/${igUserId}?fields=id,username&access_token=${encodeURIComponent(token)}`
-      );
-      const data = (await res.json()) as { id?: string; username?: string; error?: { message?: string } };
-      return {
-        key,
-        messenger: guide.nameFa,
-        ok: Boolean(res.ok && data.id),
-        detail:
-          res.ok && data.id
-            ? `متصل به اکانت @${data.username || data.id}`
-            : data.error?.message || `خطای Meta (${res.status})`,
-      };
-    } catch {
-      return { key, messenger: guide.nameFa, ok: false, detail: "خطای ارتباط با Meta Graph API" };
-    }
-  }
-
-  if (key === "twitter" && token) {
-    try {
-      const res = await fetch("https://api.x.com/2/users/me", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      return {
-        key,
-        messenger: guide.nameFa,
-        ok: res.ok,
-        detail: res.ok ? "توکن X API معتبر است" : `خطای احراز هویت X API (${res.status})`,
-      };
-    } catch {
-      return { key, messenger: guide.nameFa, ok: false, detail: "خطای ارتباط با X API" };
-    }
-  }
-
-  return {
-    key,
-    messenger: guide.nameFa,
-    ok: true,
-    detail: `توکن ثبت شده است (برای انتشار واقعی ${guide.requiresMedia !== "none" ? "ویدیو/رسانه و " : ""}Worker را نیز تنظیم کنید).`,
-  };
+  return testSingleSocialConnection({
+    ...options,
+    token: getEffectiveSocialToken(options.key),
+    customWorkerUrl: (socialSecrets.relayUrls[options.key] || "").trim(),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2744,35 +2321,10 @@ export async function ensureForumTopicForChannel(options: {
 // ---------------------------------------------------------------------------
 // Persistent Delayed, Scheduled & Recurring Post Scheduler
 // ---------------------------------------------------------------------------
-interface ScheduledJobRecord extends ScheduledPublishJobSummary {
-  telegramChatId?: number;
-}
-
-function loadScheduledJobsFromDisk(): ScheduledJobRecord[] {
-  try {
-    if (fs.existsSync(SCHEDULER_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(SCHEDULER_FILE, "utf8"));
-      if (Array.isArray(parsed)) {
-        return parsed.filter((j) => j && typeof j.id === "string" && typeof j.nextRunAt === "string");
-      }
-    }
-  } catch (err) {
-    console.warn("[dastyar] Failed to load scheduled jobs:", err);
-  }
-  return [];
-}
-
-let scheduledJobs: ScheduledJobRecord[] = loadScheduledJobsFromDisk();
+let scheduledJobs: ScheduledJobRecord[] = loadScheduledJobsFromFile(SCHEDULER_FILE);
 
 function persistScheduledJobs(): void {
-  try {
-    fs.mkdirSync(path.dirname(SCHEDULER_FILE), { recursive: true });
-    const tmp = `${SCHEDULER_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(scheduledJobs), "utf8");
-    fs.renameSync(tmp, SCHEDULER_FILE);
-  } catch (err) {
-    console.warn("[dastyar] Failed to persist scheduled jobs:", err);
-  }
+  saveScheduledJobsToFile(SCHEDULER_FILE, scheduledJobs);
 }
 
 export function listScheduledJobs(filter?: {
@@ -2843,101 +2395,30 @@ export function createScheduledJob(input: {
     normalizedMediaUrl = savePostMediaBuffer(decoded);
   }
 
-  let nextRunMs = Date.now() + 60_000;
-  let delayMinutes: number | undefined;
-  let repeatIntervalMinutes: number | undefined;
-  let repeatUnit: RepeatScheduleUnit | undefined;
-  let repeatEvery: number | undefined;
-  let scheduledTime: string | undefined;
-  let scheduledWeekday: number | undefined;
-  let timezoneOffsetMinutes: number | undefined;
-
-  if (input.kind === "delay") {
-    delayMinutes = Math.max(1, Math.min(43_200, Math.round(input.delayMinutes ?? 10)));
-    nextRunMs = Date.now() + delayMinutes * 60_000;
-  } else if (input.kind === "once") {
-    const parsed = input.runAt ? Date.parse(input.runAt) : NaN;
-    if (!Number.isFinite(parsed) || parsed <= Date.now() - 30_000) {
-      return { ok: false, error: "زمان ارسال مشخص‌شده باید در آینده باشد." };
-    }
-    nextRunMs = parsed;
-  } else {
-    repeatUnit =
-      input.repeatUnit === "hours" ||
-      input.repeatUnit === "days" ||
-      input.repeatUnit === "weeks" ||
-      input.repeatUnit === "daily_time" ||
-      input.repeatUnit === "weekly_time" ||
-      input.repeatUnit === "minutes"
-        ? input.repeatUnit
-        : "minutes";
-
-    const fallbackInterval = Math.max(
-      1,
-      Math.min(525_600, Math.round(input.repeatIntervalMinutes ?? 60))
-    );
-    repeatEvery =
-      typeof input.repeatEvery === "number" && Number.isFinite(input.repeatEvery) && input.repeatEvery >= 1
-        ? Math.min(repeatUnit === "minutes" ? 43_200 : 365, Math.round(input.repeatEvery))
-        : repeatUnit === "minutes"
-          ? fallbackInterval
-          : 1;
-
-    if (repeatUnit === "minutes") {
-      repeatIntervalMinutes = repeatEvery;
-    } else if (repeatUnit === "hours") {
-      repeatIntervalMinutes = repeatEvery * 60;
-    } else if (repeatUnit === "days") {
-      repeatIntervalMinutes = repeatEvery * 1440;
-    } else if (repeatUnit === "weeks") {
-      repeatIntervalMinutes = repeatEvery * 10_080;
-    } else if (repeatUnit === "daily_time") {
-      repeatIntervalMinutes = 1440;
-    } else {
-      repeatIntervalMinutes = 10_080;
-    }
-
-    const hasClockInput =
-      typeof input.scheduledTime === "string" && /^\d{1,2}:\d{1,2}$/.test(input.scheduledTime.trim());
-    if (
-      repeatUnit === "daily_time" ||
-      repeatUnit === "weekly_time" ||
-      ((repeatUnit === "days" || repeatUnit === "weeks") && hasClockInput)
-    ) {
-      const parsedClock = parseClockTime(input.scheduledTime || "09:00");
-      scheduledTime = parsedClock
-        ? `${String(parsedClock.hour).padStart(2, "0")}:${String(parsedClock.minute).padStart(2, "0")}`
-        : "09:00";
-    }
-    if (repeatUnit === "weekly_time") {
-      const wd = Number(input.scheduledWeekday);
-      scheduledWeekday = Number.isInteger(wd) && wd >= 0 && wd <= 6 ? wd : 6;
-    }
-    timezoneOffsetMinutes =
-      typeof input.timezoneOffsetMinutes === "number" &&
-      Number.isFinite(input.timezoneOffsetMinutes) &&
-      Math.abs(input.timezoneOffsetMinutes) <= 840
-        ? Math.round(input.timezoneOffsetMinutes)
-        : 210;
-
-    if (
-      repeatUnit === "minutes" &&
-      typeof input.delayMinutes === "number" &&
-      input.delayMinutes > 0
-    ) {
-      nextRunMs = Date.now() + Math.min(43_200, Math.round(input.delayMinutes)) * 60_000;
-    } else {
-      nextRunMs = computeNextRecurringRunMs({
-        repeatUnit,
-        repeatEvery,
-        repeatIntervalMinutes,
-        scheduledTime,
-        scheduledWeekday,
-        timezoneOffsetMinutes,
-        fromMs: Date.now(),
-      });
-    }
+  const timing = computeScheduleTiming({
+    kind: input.kind,
+    delayMinutes: input.delayMinutes,
+    runAt: input.runAt,
+    repeatIntervalMinutes: input.repeatIntervalMinutes,
+    repeatUnit: input.repeatUnit,
+    repeatEvery: input.repeatEvery,
+    scheduledTime: input.scheduledTime,
+    scheduledWeekday: input.scheduledWeekday,
+    timezoneOffsetMinutes: input.timezoneOffsetMinutes,
+  });
+  if (!timing.ok || typeof timing.nextRunMs !== "number") {
+    return { ok: false, error: timing.error || "زمان‌بندی نامعتبر است." };
   }
+  const {
+    nextRunMs,
+    delayMinutes,
+    repeatIntervalMinutes,
+    repeatUnit,
+    repeatEvery,
+    scheduledTime,
+    scheduledWeekday,
+    timezoneOffsetMinutes,
+  } = timing;
 
   const job: ScheduledJobRecord = {
     id: `sch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -3075,21 +2556,7 @@ async function executeScheduledJob(job: ScheduledJobRecord): Promise<void> {
     if (line.startsWith("✅")) okCount += 1;
   }
 
-  job.lastRunAt = new Date().toISOString();
-  job.runCount += 1;
-  job.lastStatus = `${okCount}/${targets.length} کانال منتشر شد`;
-
-  if (job.kind === "recurring" && (job.repeatIntervalMinutes || job.repeatUnit)) {
-    if (job.maxRuns && job.runCount >= job.maxRuns) {
-      job.paused = true;
-      job.lastStatus += " (تکمیل شد)";
-    } else {
-      job.nextRunAt = new Date(computeNextRecurringRunMs({ ...job, fromMs: Date.now() })).toISOString();
-    }
-  } else {
-    job.paused = true;
-    job.lastStatus += " (اجرا شد)";
-  }
+  advanceJobAfterRun(job, okCount, targets.length);
   persistScheduledJobs();
 
   void notifyReportsTopics({
@@ -3125,10 +2592,7 @@ export function startSchedulerLoop(): void {
     if (schedulerTickBusy) return;
     schedulerTickBusy = true;
     try {
-      const now = Date.now();
-      const due = scheduledJobs.filter(
-        (j) => !j.paused && Number.isFinite(Date.parse(j.nextRunAt)) && Date.parse(j.nextRunAt) <= now
-      );
+      const due = getDueScheduledJobs(scheduledJobs);
       for (const job of due) {
         await executeScheduledJob(job);
       }

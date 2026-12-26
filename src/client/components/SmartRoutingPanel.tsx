@@ -43,10 +43,13 @@ import {
   formatFirestoreErrorMessage,
   updateWorkspaceChannelCategories,
 } from "../firestoreService";
-
-type StoredChannel = ChannelConfig & { verifiedTitle: string };
-const CUSTOM_KEYWORD_BANK_STORAGE_KEY = "dastyar_custom_keyword_bank_v1";
-const CUSTOM_CATEGORY_KEYWORDS_STORAGE_KEY = "dastyar_custom_category_keywords_v1";
+import {
+  CUSTOM_CATEGORY_KEYWORDS_STORAGE_KEY,
+  CUSTOM_KEYWORD_BANK_STORAGE_KEY,
+  getBindingChannelIds,
+  type StoredChannel,
+} from "./smartRouting/routingHelpers";
+import { RoutingSimulatorSection } from "./smartRouting/RoutingSimulatorSection";
 
 interface SmartRoutingPanelProps {
   botUsername: string;
@@ -71,31 +74,6 @@ interface SmartRoutingPanelProps {
   defaultRoutingMode?: TopicRoutingMode;
   onDefaultRoutingModeChange?: (mode: TopicRoutingMode) => Promise<void> | void;
   onGoToChannels: () => void;
-}
-
-function getBindingChannelIds(
-  b: Pick<ForumTopicBinding, "targetChannelIds" | "targetChannelId" | "groupName">,
-  channels: StoredChannel[]
-): string[] {
-  const ids: string[] = [];
-  if (Array.isArray(b.targetChannelIds)) {
-    for (const id of b.targetChannelIds) {
-      if (typeof id === "string" && id.trim() && !ids.includes(id.trim())) {
-        ids.push(id.trim());
-      }
-    }
-  }
-  if (b.targetChannelId && b.targetChannelId.trim() && !ids.includes(b.targetChannelId.trim())) {
-    ids.unshift(b.targetChannelId.trim());
-  }
-  if (ids.length === 0 && b.groupName) {
-    const key = b.groupName.trim().toLowerCase();
-    const fallback = channels.find(
-      (c) => c.name.trim().toLowerCase() === key || c.chatId.trim().toLowerCase() === key
-    );
-    if (fallback) ids.push(fallback.id);
-  }
-  return ids;
 }
 
 export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
@@ -2227,91 +2205,16 @@ export const SmartRoutingPanel: React.FC<SmartRoutingPanelProps> = ({
       )}
 
       {/* Section 3: Live Smart Routing Simulator */}
-      <section className="rounded-xl border border-slate-200 bg-white p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-bold text-slate-900">آزمایش و اجرای زنده هدایت هوشمند</h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              یک متن نمونه بنویسید یا انتخاب کنید تا ببینید ربات همین لحظه آن را به کدام کانال‌ها می‌فرستد و در صورت تمایل تست ارسال بگیرید.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {TOPIC_ROUTING_SAMPLE_TEXTS.map((sample) => (
-              <button
-                key={sample.label}
-                type="button"
-                onClick={() => {
-                  setRoutingTestText(sample.text);
-                  setRoutingTestFeedback(null);
-                }}
-                className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:border-sky-500 hover:text-sky-800"
-              >
-                {sample.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <textarea
-          rows={3}
-          value={routingTestText}
-          onChange={(e) => setRoutingTestText(e.target.value)}
-          placeholder="متن خبر آزمایشی را بنویسید (مثلاً همراه با #سیاسی، #بین‌الملل یا یکی از کلیدواژه‌ها)..."
-          className="mt-3 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs leading-6 focus:border-sky-600 focus:outline-none"
-        />
-
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs">
-          <div className="space-y-1">
-            <div className="font-semibold text-slate-900">
-              مسیر تشخیص‌داده‌شده:{" "}
-              <span className="text-sky-700">
-                {liveRoutingPreview.match.source === "explicit_tag"
-                  ? `تگ موضوعی (${liveRoutingPreview.match.matchedGroups.join("، ")})`
-                  : liveRoutingPreview.match.source === "keyword"
-                    ? `کلیدواژه خودکار (${liveRoutingPreview.match.matchedKeywords.join("، ")})`
-                    : "ارسال به کانال‌های پیش‌فرض (تگ یا کلیدواژه‌ای مطابقت نداشت)"}
-              </span>
-            </div>
-            <div className="text-[11px] text-slate-600">
-              کانال‌های مقصد ({liveRoutingPreview.effectiveTargets.length}):{" "}
-              <span className="font-semibold text-slate-900">
-                {liveRoutingPreview.effectiveTargets.length > 0
-                  ? liveRoutingPreview.effectiveTargets
-                      .map((c) => `${c.name} (${c.chatId})`)
-                      .join("، ")
-                  : "کانالی تعریف نشده است"}
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={
-              routingTestBusy ||
-              !botConfigured ||
-              !routingTestText.trim() ||
-              liveRoutingPreview.effectiveTargets.length === 0
-            }
-            onClick={() => void handleExecuteSmartRoutingTest()}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <Play className="h-3.5 w-3.5" />
-            <span>
-              {routingTestBusy ? "در حال ارسال..." : "اجرا و ارسال به کانال‌های شناسایی‌شده"}
-            </span>
-          </button>
-        </div>
-
-        {routingTestFeedback && (
-          <p
-            className={`mt-2.5 text-xs font-semibold ${
-              routingTestFeedback.ok ? "text-emerald-700" : "text-red-600"
-            }`}
-          >
-            {routingTestFeedback.text}
-          </p>
-        )}
-      </section>
+      <RoutingSimulatorSection
+        routingTestText={routingTestText}
+        onChangeText={setRoutingTestText}
+        onClearFeedback={() => setRoutingTestFeedback(null)}
+        liveRoutingPreview={liveRoutingPreview}
+        routingTestBusy={routingTestBusy}
+        botConfigured={botConfigured}
+        onExecute={() => void handleExecuteSmartRoutingTest()}
+        routingTestFeedback={routingTestFeedback}
+      />
 
       {/* Section 4: Telegram Forum Topics */}
       <section className="rounded-xl border border-slate-200 bg-white p-6">
