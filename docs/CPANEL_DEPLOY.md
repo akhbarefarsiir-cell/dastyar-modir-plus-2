@@ -7,7 +7,8 @@
 ---
 
 ## ۱. پیش‌نیازهای هاست cPanel
-- بخش **Setup Node.js App** با نسخه **Node.js 22** (یا `20.x`)؛ **اگر هاست فقط Node.js `18.20.8` دارد** هم می‌توانید نسخه ساخته‌شده (`dist/`) را با یک `package.json` سبک (فقط `dotenv`، `express` و `jsonwebtoken`) روی سرور اجرا کنید. *(ساخت اولیه `npm run build` روی سیستم خودتان با Node 20/22 انجام می‌شود.)*
+- بخش **Setup Node.js App** با نسخه **Node.js `18.20.8` یا بالاتر**. زنجیره ساخت پروژه به Vite 6 و Tailwind CSS 3 منتقل شده تا هم با Node 18.20.8 و هم با Node 22+ سازگار باشد. برای هاست شما که Node 18.20.8 دارد، همین نسخه قابل استفاده است؛ در صورت فراهم شدن Node 22 یا بالاتر، ارتقا توصیه می‌شود.
+- **هشدار امنیتی:** Node.js 18 از 30 آوریل 2025 به پایان عمر پشتیبانی رسمی رسیده و دیگر وصله امنیتی رسمی دریافت نمی‌کند. سازگاری فنی به معنی توصیه امنیتی برای استفاده بلندمدت نیست.
 - گواهی SSL فعال (**AutoSSL / Let's Encrypt**) برای دامنه `https://dastyar.farsi-group.ir`
 - دسترسی به **File Manager** یا SSH/Git
 - *(اختیاری برای دیتابیس رابطه‌ای)*: **MySQL 8+** یا **MariaDB 10.6+** در cPanel
@@ -18,7 +19,7 @@
 روی سیستم خودتان (یا اگر SSH دارید داخل سرور) این دستورات را اجرا کنید:
 
 ```bash
-npm ci
+npm install
 npm run lint
 npm run build
 ```
@@ -48,7 +49,7 @@ npm run build
 
 | فیلد | مقدار پیشنهادی |
 |---|---|
-| **Node.js version** | `22.x` (یا `20.x`) |
+| **Node.js version** | `18.20.8` (برای هاست فعلی) یا `22.x` و بالاتر در صورت ارائه هاست |
 | **Application mode** | `Production` |
 | **Application root** | `dastyar-modir-plus` |
 | **Application URL** | `dastyar.farsi-group.ir` |
@@ -65,8 +66,8 @@ npm run build
 
 ```env
 NODE_ENV=production
+ENVIRONMENT=production
 HOST=0.0.0.0
-PORT=3000
 STORAGE_DRIVER=file
 SECRET_KEY=<یک رشته تصادفی قوی ۶۴ کاراکتری>
 TRANSFER_ALLOW_PRIVATE_URLS=false
