@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Multi-tenant Telegram channel management and domestic messenger relay platform API (migrated from Python/FastAPI to Node.js/Express).",
+  "engines": {
+    "node": "^18.20.8 || ^20.0.0 || >=22.0.0"
+  },
   "scripts": {
     "dev": "tsx src/server.ts",
     "build": "vite build && tsc -p tsconfig.server.json",
@@ -12,27 +15,28 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@firebase/eslint-plugin-security-rules": "^0.0.2",
-    "@tailwindcss/vite": "^4.3.5",
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.1",
     "dotenv": "^16.4.7",
-    "eslint": "^10.16.0",
     "express": "^4.21.2",
     "firebase": "^13.5.0",
     "jsonwebtoken": "^9.0.2",
     "lucide-react": "^1.90.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "tailwindcss": "^4.3.5",
-    "vite": "^8.4.2"
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@types/express": "^5.0.1",
     "@types/jsonwebtoken": "^9.0.9",
     "@types/node": "^22.13.10",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "autoprefixer": "^10.4.21",
+    "eslint": "^9.39.1",
+    "postcss": "^8.5.6",
+    "tailwindcss": "^3.4.17",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2"
+    "typescript": "^5.8.2",
+    "vite": "^6.4.6"
   }
 }
